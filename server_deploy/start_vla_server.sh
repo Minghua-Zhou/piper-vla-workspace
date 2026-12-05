@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 【租用 GPU 卡 1】启动 Hugging Face LeRobot 原生 PyTorch π₀.₅ 远程推理服务 (port 8000)
+# 【租用 GPU 卡 1】启动 Hugging Face LeRobot 官方原生 PyTorch π₀.₅ 远程推理服务 (port 8000)
+# 兼容 LeRobot v0.7+ (`lerobot[remote]` / `lerobot-policy-server`) 与 v0.4-0.6 (`lerobot.async_inference`)。
+#
 # 同时服务于：
-#   - 项目 A：Linux 控臂电脑 (client_piper / lerobot remote RTC 客户端)
-#   - 项目 B：RPent / Harness VLA 的 --vla-endpoint (pi0_pick)
+#   - 项目 A：Linux 控臂宿主机 (`client_piper/run_inference.py --ros2 --policy-path <ckpt>`)
+#   - 项目 B：RPent / Harness VLA 的冻结局部抓取原语 (`pi0_pick`)
+#
+# 注意：官方 `lerobot-policy-server` 是无状态 gRPC 服务，具体模型路径 (`lerobot/pi05_base`
+# 或微调后的本地/HF 权重路径) 由客户端连接时通过 `RemotePolicyConfig` 动态下发加载。
 #
 # 用法示例：
-#   # 加载 Colab 训好的 LoRA / 合并权重
-#   POLICY_PATH=$HOME/checkpoints/piper_pi05_lora_v1/pretrained_model \
-#   bash server_deploy/start_vla_server.sh
-#
-#   # 或直接加载 Hugging Face 私有库权重
-#   POLICY_PATH=your_hf_user/piper-pi05-lora \
-#   bash server_deploy/start_vla_server.sh
+#   HOST=0.0.0.0 PORT=8000 FPS=15 CUDA_DEVICE=0 bash server_deploy/start_vla_server.sh
 # ==============================================================================
 set -euo pipefail
 
-POLICY_PATH="${POLICY_PATH:-lerobot/pi05_base}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 CUDA_DEVICE="${CUDA_DEVICE:-0}"
 FPS="${FPS:-15}"
 
 echo "============================================================"
-echo "[GPU Card 1] 启动 LeRobot 原生 PyTorch π₀.₅ Policy Server"
+echo "[GPU Card 1] 启动官方 LeRobot Policy Server (PyTorch pi05 + RTC)"
 echo "  GPU:         CUDA_VISIBLE_DEVICES=${CUDA_DEVICE}"
-echo "  Checkpoint:  ${POLICY_PATH}"
-echo "  Control FPS: ${FPS} Hz (匹配真实采集数据)"
-echo "  Endpoint:    ${HOST}:${PORT}"
+echo "  Control FPS: ${FPS} Hz (严格对齐真实 LeRobot v3.0 采集帧率)"
+echo "  gRPC Listen: ${HOST}:${PORT}"
 echo "============================================================"
 
 if command -v lerobot-policy-server >/dev/null 2>&1; then
@@ -36,10 +33,21 @@ if command -v lerobot-policy-server >/dev/null 2>&1; then
     --host="${HOST}" \
     --port="${PORT}" \
     --fps="${FPS}"
-else
+elif python3 -c "import lerobot.remote.policy_server" >/dev/null 2>&1; then
+  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
+  python3 -m lerobot.remote.policy_server \
+    --host="${HOST}" \
+    --port="${PORT}" \
+    --fps="${FPS}"
+elif python3 -c "import lerobot.async_inference.policy_server" >/dev/null 2>&1; then
   CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
   python3 -m lerobot.async_inference.policy_server \
     --host="${HOST}" \
     --port="${PORT}" \
     --fps="${FPS}"
+else
+  echo "[Error] 未检测到官方 LeRobot 远程推理模块。请先在租卡 1 上安装："
+  echo '  pip install "lerobot[pi,remote]" grpcio   # LeRobot v0.7+'
+  echo '  # 或旧版：pip install "lerobot[pi,async]" grpcio'
+  exit 1
 fi

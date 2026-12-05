@@ -57,6 +57,8 @@ class CameraSpec:
     fourcc: str = "MJPG"
     serial_number: str = ""
     enable_depth: bool = False
+    ros2_rgb_topic: str = ""
+    ros2_depth_topic: str = ""
 
 
 @dataclass
@@ -212,6 +214,8 @@ def _to_camera_spec(raw: Dict[str, Any], default: CameraSpec) -> CameraSpec:
         "fourcc": raw.get("fourcc", default.fourcc),
         "serial_number": str(raw.get("serial_number", default.serial_number)),
         "enable_depth": bool(raw.get("enable_depth", default.enable_depth)),
+        "ros2_rgb_topic": str(raw.get("ros2_rgb_topic", default.ros2_rgb_topic)),
+        "ros2_depth_topic": str(raw.get("ros2_depth_topic", default.ros2_depth_topic)),
     }
     return CameraSpec(**merged)
 

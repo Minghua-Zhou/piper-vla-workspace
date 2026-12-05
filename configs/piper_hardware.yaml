@@ -39,6 +39,7 @@ cameras:
     name: "emeet_c960"
     type: "opencv"
     device: 0
+    ros2_rgb_topic: "/global_cam/image_raw"
     width: 640
     height: 480
     fps: 15
@@ -52,6 +53,8 @@ cameras:
     name: "realsense_d405"
     type: "realsense"
     serial_number: ""
+    ros2_rgb_topic: "/wrist_cam/color/image_raw"
+    ros2_depth_topic: "/wrist_cam/aligned_depth_to_color/image_raw"
     width: 640
     height: 480
     fps: 15

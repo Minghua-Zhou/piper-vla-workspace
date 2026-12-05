@@ -120,6 +120,7 @@ def run_split_card_rpent_pipeline_check(memory_dir: Path) -> None:
 
 def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
     """Runs Project B RPent pipeline directly on Menagerie agilex_piper physics with real Jacobian IK & 3D projection."""
+    import imageio.v2 as imageio  # type: ignore
     import mujoco  # type: ignore
     import numpy as np  # type: ignore
     from PIL import Image  # type: ignore
@@ -139,8 +140,21 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
     card1.start()
     card2.start()
 
-    backend = MuJoCoPiperBackend(model, data, cfg.robot, cfg.safety)
     cameras = MuJoCoDualCameraRig(model, data, cfg.exterior_camera, cfg.wrist_camera)
+    video_frames: List[object] = []
+
+    class _RecordingProjectBBackend(MuJoCoPiperBackend):
+        def _write_hardware(self, joints_rad, gripper_m, gripper_force) -> None:
+            super()._write_hardware(joints_rad, gripper_m, gripper_force)
+            if cameras._renderer is not None:
+                cameras._renderer.disable_depth_rendering()
+                cameras._renderer.update_scene(self.data, camera="global_cam")
+                ext = cameras._renderer.render().copy()
+                cameras._renderer.update_scene(self.data, camera="wrist_cam")
+                wrist = cameras._renderer.render().copy()
+                video_frames.append(np.concatenate([ext[::2, ::2], wrist[::2, ::2]], axis=1))
+
+    backend = _RecordingProjectBBackend(model, data, cfg.robot, cfg.safety)
 
     try:
         backend.connect()
@@ -252,7 +266,7 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
         assert report.success, f"MuJoCo Flash Mode failed: {report.log}"
         assert report.llm_calls == 0
 
-        # Capture visual frame after Staging/Transport in MuJoCo
+        # Capture visual frame after Staging/Transport in MuJoCo + save full Flash Mode rollout MP4
         snap = cameras.capture()
         out_dir = Path("outputs")
         out_dir.mkdir(exist_ok=True)
@@ -265,12 +279,18 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
             f"Project B arm failed guard-proof park (err={backend.final_park_error_rad:.4f} rad)"
         )
 
+        mp4_path = out_dir / "mujoco_project_b_rollout.mp4"
+        if video_frames:
+            imageio.mimsave(str(mp4_path), video_frames, fps=15)
+        assert mp4_path.exists() and mp4_path.stat().st_size > 1024, "Project B MP4 was not generated!"
+
         print(
             f"[MuJoCo Project B PASS] 3D_backproj_err={proj_err_mm:.4f}mm | "
             f"flash_steps={report.steps_executed} | llm_calls={report.llm_calls} | "
             f"rebound_cube={[round(x, 3) for x in report.rebound_anchors['cube_3d']]} | "
             f"peak_qvel={backend.peak_joint_speed_rad_s:.3f} rad/s | "
-            f"park_err={backend.final_park_error_rad:.4f} rad | parked={backend.parked_before_disconnect}"
+            f"park_err={backend.final_park_error_rad:.4f} rad | parked={backend.parked_before_disconnect} | "
+            f"video_frames={len(video_frames)}"
         )
     finally:
         cameras.stop()

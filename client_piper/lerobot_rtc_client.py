@@ -1,21 +1,202 @@
 """Official LeRobot Async Inference / RTC Client Adapter + Local Loopback HTTP Client.
 
 严格遵循双轨原则：
-  1. 真实部署（Linux 控臂机 -> 租卡 1）：直接对接官方 `huggingface/lerobot` 的
-     `lerobot.async_inference` / `lerobot-policy-server` + 官方 RTC `ActionQueue`；
-  2. Mac 本地 Pipeline / MuJoCo 联调验证：支持通过标准 HTTP JSON-RPC 访问本机
-     `127.0.0.1:8000` 模拟策略服务端，真实走通跨进程网络 RTT、异步预取、延迟跳帧、
-     RTC 前缀同步与断联看门狗，无需 GPU 即可 100% 验真整条软件管线！
+  1. 真实部署（Linux 控臂机 -> GPU 卡 1 `lerobot-policy-server`）：
+     `LeRobotAsyncPolicyClient` 通过官方 `huggingface/lerobot` gRPC 协议
+     (`AsyncInferenceStub` + `RemotePolicyConfig` + `pi05` + 官方 RTC 配置) 对接远程推理服务；
+  2. Mac 本地 Pipeline / MuJoCo 联调验证：
+     `HTTPPolicyClient` 通过标准 HTTP JSON-RPC 访问本机 `127.0.0.1:8000` 模拟策略服务端，
+     真实走通跨进程 RTT、异步预取、延迟跳帧、RTC 前缀同步与断联看门狗。
 """
 from __future__ import annotations
 
 import json
+import pickle
+import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence
 
 from client_piper.cameras import DualCameraFrame
 from client_piper.config import WorkspaceConfig
 from client_piper.policy_client import PolicyClient
+
+
+class LeRobotAsyncPolicyClient(PolicyClient):
+    """Official `huggingface/lerobot` gRPC client talking to `lerobot-policy-server` (pi05 + RTC)."""
+
+    def __init__(
+        self,
+        cfg: WorkspaceConfig,
+        pretrained_name_or_path: str = "lerobot/pi05_base",
+        policy_device: str = "cuda",
+        rtc_enabled: bool = True,
+        execution_horizon: int = 15,
+    ) -> None:
+        self.cfg = cfg
+        self.pretrained_name_or_path = pretrained_name_or_path
+        self.policy_device = policy_device
+        self.rtc_enabled = rtc_enabled
+        self.execution_horizon = execution_horizon
+        self.server_address = f"{cfg.vla_endpoint.host}:{cfg.vla_endpoint.port}"
+
+        self._channel: Any = None
+        self._stub: Any = None
+        self._services_pb2: Any = None
+        self._send_bytes_fn: Any = None
+        self._timed_obs_cls: Any = None
+        self._remote_cfg_cls: Any = None
+        self._initialized = False
+        self._timestep = 0
+
+    def build_remote_policy_config_dict(self) -> Dict[str, Any]:
+        """Exact LeRobot v3.0 `pi05` + RTC feature contract sent to `lerobot-policy-server`."""
+        return {
+            "policy_type": "pi05",
+            "pretrained_name_or_path": self.pretrained_name_or_path,
+            "device": self.policy_device,
+            "actions_per_chunk": int(self.cfg.async_chunking.chunk_size),
+            "fps": float(self.cfg.robot.control_hz),
+            "rtc_enabled": bool(self.rtc_enabled),
+            "rtc_execution_horizon": int(self.execution_horizon),
+            "lerobot_features": {
+                "observation.state": {"dtype": "float32", "shape": [7]},
+                self.cfg.exterior_camera.openpi_key: {
+                    "dtype": "image",
+                    "shape": [
+                        int(self.cfg.exterior_camera.height),
+                        int(self.cfg.exterior_camera.width),
+                        3,
+                    ],
+                },
+                self.cfg.wrist_camera.openpi_key: {
+                    "dtype": "image",
+                    "shape": [
+                        int(self.cfg.wrist_camera.height),
+                        int(self.cfg.wrist_camera.width),
+                        3,
+                    ],
+                },
+            },
+        }
+
+    def build_observation_dict(
+        self,
+        frame: DualCameraFrame,
+        state_7d: Sequence[float],
+        prompt: str,
+    ) -> Dict[str, Any]:
+        """Build the exact LeRobot v3.0 observation dict matching our 15 Hz PiPER dataset."""
+        obs: Dict[str, Any] = {
+            "joint1.pos": float(state_7d[0]),
+            "joint2.pos": float(state_7d[1]),
+            "joint3.pos": float(state_7d[2]),
+            "joint4.pos": float(state_7d[3]),
+            "joint5.pos": float(state_7d[4]),
+            "joint6.pos": float(state_7d[5]),
+            "gripper.pos": float(state_7d[6]),
+            "observation.state": [float(x) for x in state_7d[:7]],
+            self.cfg.exterior_camera.openpi_key: frame.exterior_rgb,
+            self.cfg.wrist_camera.openpi_key: frame.wrist_rgb,
+            "task": str(prompt),
+        }
+        return obs
+
+    def connect(self) -> None:
+        """Open gRPC channel and negotiate `RemotePolicyConfig` with official `lerobot-policy-server`."""
+        try:
+            import grpc  # type: ignore
+            from lerobot.transport import services_pb2, services_pb2_grpc  # type: ignore
+            from lerobot.transport.utils import send_bytes_in_chunks  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "Official LeRobot remote gRPC client requires `lerobot[async]` (v0.4-0.6) or "
+                "`lerobot[remote]` (v0.7+) + `grpcio` on the Linux client host:\n"
+                '  pip install "lerobot[async]" grpcio   # or pip install "lerobot[remote]"'
+            ) from exc
+
+        # Resolve helper dataclasses across LeRobot v0.4-0.6 (`async_inference`) and v0.7+ (`remote`)
+        try:
+            from lerobot.async_inference.helpers import (  # type: ignore
+                RemotePolicyConfig,
+                TimedObservation,
+            )
+        except ImportError:
+            from lerobot.remote.helpers import (  # type: ignore
+                RemotePolicyConfig,
+                TimedObservation,
+            )
+
+        self._services_pb2 = services_pb2
+        self._send_bytes_fn = send_bytes_in_chunks
+        self._timed_obs_cls = TimedObservation
+        self._remote_cfg_cls = RemotePolicyConfig
+
+        self._channel = grpc.insecure_channel(
+            self.server_address,
+            options=[
+                ("grpc.max_send_message_length", 32 * 1024 * 1024),
+                ("grpc.max_receive_message_length", 32 * 1024 * 1024),
+            ],
+        )
+        self._stub = services_pb2_grpc.AsyncInferenceStub(self._channel)
+        self._stub.Ready(services_pb2.Empty(), timeout=self.cfg.vla_endpoint.timeout_s)
+
+        cfg_dict = self.build_remote_policy_config_dict()
+        remote_cfg = RemotePolicyConfig(
+            policy_type=cfg_dict["policy_type"],
+            pretrained_name_or_path=cfg_dict["pretrained_name_or_path"],
+            lerobot_features=cfg_dict["lerobot_features"],
+            actions_per_chunk=cfg_dict["actions_per_chunk"],
+            device=cfg_dict["device"],
+        )
+        cfg_bytes = pickle.dumps(remote_cfg)
+        self._stub.SendPolicyInstructions(
+            services_pb2.PolicySetup(data=cfg_bytes),
+            timeout=max(10.0, self.cfg.vla_endpoint.timeout_s),
+        )
+        self._initialized = True
+
+    def infer(
+        self,
+        frame: DualCameraFrame,
+        state_7d: Sequence[float],
+        prompt: str,
+    ) -> List[List[float]]:
+        if not self._initialized:
+            self.connect()
+
+        self._timestep += 1
+        obs_dict = self.build_observation_dict(frame, state_7d, prompt)
+        timed_obs = self._timed_obs_cls(
+            timestamp=time.time(),
+            observation=obs_dict,
+            timestep=self._timestep,
+            must_go=True,
+        )
+        raw_obs = pickle.dumps(timed_obs)
+        self._send_bytes_fn(
+            raw_obs,
+            self._services_pb2.Observation,
+            self._stub.SendObservations,
+        )
+        resp = self._stub.GetActions(
+            self._services_pb2.Empty(),
+            timeout=self.cfg.vla_endpoint.timeout_s,
+        )
+        timed_actions = pickle.loads(resp.data)
+        chunk: List[List[float]] = []
+        for ta in timed_actions:
+            act = ta.get_action() if hasattr(ta, "get_action") else ta
+            if hasattr(act, "tolist"):
+                act = act.tolist()
+            chunk.append([float(v) for v in act[:7]])
+        return chunk
+
+    def close(self) -> None:
+        if self._channel is not None:
+            self._channel.close()
+            self._channel = None
+            self._initialized = False
 
 
 class HTTPPolicyClient(PolicyClient):
@@ -84,7 +265,7 @@ def build_official_lerobot_client_cmd(
     actions_per_chunk: int = 50,
     execution_horizon: int = 15,
 ) -> List[str]:
-    """Build the canonical upstream `huggingface/lerobot` remote RTC client CLI command."""
+    """Build the canonical upstream `huggingface/lerobot` remote RTC rollout CLI command."""
     return [
         "lerobot-rollout",
         "--strategy.type=base",

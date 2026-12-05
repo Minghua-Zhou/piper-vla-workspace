@@ -13,20 +13,26 @@
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from client_piper.async_chunk_buffer import AsyncChunkBuffer
-from client_piper.cameras import MockCameraRig
+from client_piper.cameras import DualCameraFrame, MockCameraRig
 from client_piper.config import load_workspace_config
 from client_piper.grasp_recovery import GraspRecoveryMonitor, GraspState
-from client_piper.lerobot_rtc_client import HTTPPolicyClient
+from client_piper.lerobot_rtc_client import HTTPPolicyClient, LeRobotAsyncPolicyClient
 from client_piper.piper_backend import MockPiperBackend
 from client_piper.policy_client import MockPolicyClient
+from client_piper.ros2_cameras import ROS2DualCameraRig, decode_ros_image_msg
+from client_piper.ros2_piper_backend import ROS2PiperBackend
 from client_piper.run_inference import AsyncPiperController
 from client_piper.safety_guard import SafetyGuard
 from rpent_piper.robots.piper.handeye_3d import (
@@ -35,7 +41,8 @@ from rpent_piper.robots.piper.handeye_3d import (
     back_project_pixel_to_base,
     load_d405_calibration,
 )
-from sim_mujoco.local_servers import LocalCard1VLAServer
+from rpent_piper.robots.piper.ros2_runtime import create_piper_rpent_runtime
+from sim_mujoco.local_servers import LocalCard1VLAServer, LocalCard2SAM3Server
 from sim_mujoco.verify_project_b_pipeline import run_split_card_rpent_pipeline_check
 from train_colab.inspect_dataset_health import audit_dataset
 
@@ -234,6 +241,212 @@ class TestPiperFullPipelines(unittest.TestCase):
         self.assertIn("--policy.type=pi05", proc.stdout)
         self.assertIn("--peft.method_type=LORA", proc.stdout)
         self.assertIn("augment_dataset_quantile_stats.py", proc.stdout)
+
+    def test_08_ros2_cameras_and_backend_message_contract(self) -> None:
+        # 1. Verify ROS 2 topics loaded from piper_hardware.yaml
+        self.assertEqual(self.cfg.exterior_camera.ros2_rgb_topic, "/global_cam/image_raw")
+        self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/wrist_cam/color/image_raw")
+        self.assertEqual(
+            self.cfg.wrist_camera.ros2_depth_topic,
+            "/wrist_cam/aligned_depth_to_color/image_raw",
+        )
+
+        # 2. Verify ROS 2 JointState + PoseStamped parsing on ROS2PiperBackend
+        ros_backend = ROS2PiperBackend(self.cfg.robot, self.cfg.safety)
+        ros_backend._on_joint_state(SimpleNamespace(position=[0.1, 1.2, -0.7, 0.0, 0.3, 0.0, 0.042]))
+        ros_backend._on_tcp_pose(
+            SimpleNamespace(
+                pose=SimpleNamespace(
+                    position=SimpleNamespace(x=0.31, y=-0.04, z=0.22),
+                    orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                )
+            )
+        )
+        st = ros_backend.read_state()
+        self.assertEqual(len(st.as_7d_vector()), 7)
+        self.assertAlmostEqual(st.gripper_m, 0.042, places=6)
+        self.assertEqual(ros_backend.read_tcp_pose(), [0.31, -0.04, 0.22, 0.0, 0.0, 0.0, 1.0])
+
+        # 3. Verify pure-NumPy ROS 2 Image decoding (bgr8 -> rgb8, 16UC1 mm -> meters) & staleness guard
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            return
+        bgr_raw = np.zeros((4, 6, 3), dtype=np.uint8)
+        bgr_raw[:, :, 0] = 200  # Blue channel in BGR
+        bgr_raw[:, :, 2] = 50   # Red channel in BGR
+        rgb = decode_ros_image_msg(
+            SimpleNamespace(height=4, width=6, encoding="bgr8", data=bgr_raw.tobytes())
+        )
+        self.assertEqual(int(rgb[0, 0, 0]), 50)   # R
+        self.assertEqual(int(rgb[0, 0, 2]), 200)  # B
+
+        depth_mm = np.full((4, 6), 250, dtype=np.uint16)  # 0.250 m
+        depth_m = decode_ros_image_msg(
+            SimpleNamespace(height=4, width=6, encoding="16UC1", data=depth_mm.tobytes())
+        )
+        self.assertAlmostEqual(float(depth_m[0, 0]), 0.25, places=5)
+
+        rig = ROS2DualCameraRig(
+            self.cfg.exterior_camera, self.cfg.wrist_camera, max_frame_age_s=0.05
+        )
+        rig._on_exterior_image(SimpleNamespace(height=4, width=6, encoding="bgr8", data=bgr_raw.tobytes()))
+        rig._on_wrist_image(SimpleNamespace(height=4, width=6, encoding="rgb8", data=rgb.tobytes()))
+        rig._on_wrist_depth(SimpleNamespace(height=4, width=6, encoding="16UC1", data=depth_mm.tobytes()))
+        frame = rig.capture()
+        self.assertEqual(frame.exterior_rgb.shape, (4, 6, 3))
+        self.assertAlmostEqual(float(frame.wrist_depth_m[0, 0]), 0.25, places=5)
+        time.sleep(0.07)
+        with self.assertRaises(TimeoutError):
+            rig.capture()
+
+    def test_09_lerobot_grpc_contract_and_colab_cli_launcher_dry_run(self) -> None:
+        client = LeRobotAsyncPolicyClient(
+            self.cfg,
+            pretrained_name_or_path="user/piper_pi05_lora_v1",
+            rtc_enabled=True,
+            execution_horizon=15,
+        )
+        rcfg = client.build_remote_policy_config_dict()
+        self.assertEqual(rcfg["policy_type"], "pi05")
+        self.assertEqual(rcfg["fps"], 15.0)
+        self.assertTrue(rcfg["rtc_enabled"])
+        self.assertIn("observation.images.global", rcfg["lerobot_features"])
+        self.assertIn("observation.images.wrist", rcfg["lerobot_features"])
+
+        dummy_frame = DualCameraFrame(exterior_rgb="g", wrist_rgb="w", wrist_depth_m=None, timestamp_s=0.0)
+        obs = client.build_observation_dict(dummy_frame, [0.0, 1.2, -0.7, 0.0, 0.3, 0.0, 0.05], "put cube")
+        self.assertEqual(obs["task"], "put cube")
+        self.assertEqual(len(obs["observation.state"]), 7)
+
+        # Verify colab_launch.sh dry-run emits exact google-colab-cli 0.8.1 flags (--timeout 0 --keep -s)
+        env = os.environ.copy()
+        env["DATASET_REPO_ID"] = "user/piper_vla_v2_clean"
+        env["JOB_NAME"] = "ci_smoke"
+        env["DRY_RUN"] = "true"
+        env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
+        if (Path.home() / ".local" / "bin" / "colab").exists():
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "train_colab" / "colab_launch.sh")],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("colab run --gpu A100 --timeout 0 --keep -s piper-pi05-ci_smoke", proc.stdout)
+            self.assertIn("colab download -s piper-pi05-ci_smoke", proc.stdout)
+            self.assertIn("colab log -s piper-pi05-ci_smoke", proc.stdout)
+            self.assertIn("colab stop -s piper-pi05-ci_smoke", proc.stdout)
+
+    def test_10_project_b_runtime_bridge_and_empty_grasp_detection(self) -> None:
+        card2 = LocalCard2SAM3Server(host="127.0.0.1", port=0, latency_ms=10.0)
+        card2.start()
+        try:
+            backend = MockPiperBackend(
+                self.cfg.robot,
+                self.cfg.safety,
+                inject_empty_grasp_attempts=1,
+                object_width_m=0.028,
+            )
+            backend.connect()
+            cameras = MockCameraRig(self.cfg.exterior_camera, self.cfg.wrist_camera)
+            cameras.start()
+            policy = MockPolicyClient(self.cfg, mean_latency_ms=10.0)
+            intr = CameraIntrinsics(640, 480, 392.0, 391.3, 321.5, 233.2)
+            t_ee_cam = RigidTransform((0.0, 0.0, 0.05), (0.0, 0.0, 0.0, 1.0))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tk = create_piper_rpent_runtime(
+                    cfg=self.cfg,
+                    backend=backend,
+                    cameras=cameras,
+                    policy=policy,
+                    intrinsics=intr,
+                    t_ee_cam=t_ee_cam,
+                    moveit_move_xyz_fn=lambda xyz, g: {"ok": True, "reached_xyz": list(xyz)},
+                    memory_dir=Path(tmp),
+                    sam3_endpoint=f"http://127.0.0.1:{card2.port}",
+                    realtime_sleep=False,
+                )
+                # First pi0_pick closes into an injected empty grasp -> toolkit must flag ok=False & empty_grasp!
+                res_empty = tk.execute_tool("pi0_pick", prompt="pick blue cube", max_seconds=3.0)
+                self.assertFalse(res_empty["ok"])
+                self.assertEqual(res_empty.get("failure_mode"), "empty_grasp")
+
+                # Release & retry -> attempt 2 grasps 28mm cube cleanly!
+                tk.execute_tool("release", open_width_m=0.068)
+                policy.reset_phase()
+                res_ok = tk.execute_tool("pi0_pick", prompt="pick blue cube", max_seconds=3.0)
+                self.assertTrue(res_ok["ok"])
+                self.assertGreater(res_ok["final_gripper_m"], 0.020)
+            cameras.stop()
+            backend.safe_park_and_disconnect(realtime_sleep=False)
+        finally:
+            card2.stop()
+
+    def test_11_dataset_health_gate_passes_clean_v30_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = root / "lerobot" / "meta"
+            meta.mkdir(parents=True)
+            for ck in ("observation.images.global", "observation.images.wrist"):
+                vdir = root / "lerobot" / "videos" / ck / "chunk-000"
+                vdir.mkdir(parents=True)
+                (vdir / "file-000.mp4").write_bytes(b"")  # Presence check in stdlib mode
+
+            (meta / "info.json").write_text(
+                json.dumps(
+                    {
+                        "codebase_version": "v3.0",
+                        "robot_type": "piper_single_arm",
+                        "fps": 15,
+                        "total_episodes": 20,
+                        "total_frames": 4500,
+                        "features": {
+                            "observation.state": {"shape": [7], "names": ["j1", "j2", "j3", "j4", "j5", "j6", "g"]},
+                            "action": {"shape": [7], "names": ["j1", "j2", "j3", "j4", "j5", "j6", "g"]},
+                            "observation.images.global": {"shape": [480, 640, 3]},
+                            "observation.images.wrist": {"shape": [480, 640, 3]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (meta / "stats.json").write_text(
+                json.dumps(
+                    {
+                        "observation.state": {
+                            "mean": [0.0, 1.25, -0.75, 0.0, 0.35, 0.0, 0.045],
+                            "min": [-0.5, 0.3, -1.5, -0.3, -0.2, -0.5, 0.025],
+                            "max": [0.5, 1.8, -0.3, 0.3, 0.8, 0.5, 0.068],
+                            "q01": [-0.4, 0.4, -1.4, -0.2, -0.1, -0.4, 0.026],
+                            "q99": [0.4, 1.7, -0.35, 0.2, 0.75, 0.4, 0.067],
+                        },
+                        "action": {
+                            "mean": [0.002, 1.255, -0.755, 0.0, 0.352, 0.0, 0.044],
+                            "min": [-0.5, 0.3, -1.5, -0.3, -0.2, -0.5, 0.015],
+                            "max": [0.5, 1.8, -0.3, 0.3, 0.8, 0.5, 0.068],
+                            "q01": [-0.4, 0.4, -1.4, -0.2, -0.1, -0.4, 0.018],
+                            "q99": [0.4, 1.7, -0.35, 0.2, 0.75, 0.4, 0.067],
+                        },
+                        "observation.images.global": {
+                            "mean": [[[0.48]], [[0.49]], [[0.47]]],
+                            "std": [[[0.22]], [[0.21]], [[0.23]]],
+                        },
+                        "observation.images.wrist": {
+                            "mean": [[[0.42]], [[0.44]], [[0.43]]],
+                            "std": [[[0.19]], [[0.20]], [[0.18]]],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = audit_dataset(root)
+            self.assertTrue(rep.gate_passed, f"Unexpected blockers: {rep.blockers}")
+            self.assertEqual(rep.warnings, [])
+            self.assertTrue(rep.has_quantiles)
+            self.assertEqual(rep.inferred_action_mode, "absolute_joint")
 
 
 if __name__ == "__main__":

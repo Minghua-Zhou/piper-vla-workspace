@@ -13,9 +13,10 @@ from client_piper.async_chunk_buffer import AsyncChunkBuffer
 from client_piper.cameras import CameraRig, MockCameraRig, RealDualCameraRig
 from client_piper.config import WorkspaceConfig, load_workspace_config
 from client_piper.grasp_recovery import GraspRecoveryMonitor, GraspState
-from client_piper.lerobot_rtc_client import HTTPPolicyClient
+from client_piper.lerobot_rtc_client import HTTPPolicyClient, LeRobotAsyncPolicyClient
 from client_piper.piper_backend import MockPiperBackend, PiperBackend, PyAgxArmBackend
-from client_piper.policy_client import MockPolicyClient, OpenPIWebSocketClient, PolicyClient
+from client_piper.policy_client import MockPolicyClient, PolicyClient
+from client_piper.ros2_cameras import ROS2DualCameraRig
 from client_piper.ros2_piper_backend import ROS2PiperBackend
 
 
@@ -276,7 +277,22 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument("--mock", action="store_true", help="Run full simulation on Mac without hardware")
     mode.add_argument("--ros2", action="store_true", help="Run on Ubuntu ROS 2 Jazzy host (/feedback -> /control/joint_states)")
     mode.add_argument("--real", action="store_true", help="Run direct pyAgxArm CAN0 backend on Linux host")
-    parser.add_argument("--http-policy", action="store_true", help="Use HTTP JSON-RPC policy client (local/test server)")
+    parser.add_argument(
+        "--policy-path",
+        type=str,
+        default="lerobot/pi05_base",
+        help="Hugging Face repo ID or remote GPU checkpoint path for official lerobot-policy-server",
+    )
+    parser.add_argument(
+        "--http-policy",
+        action="store_true",
+        help="Use HTTP JSON-RPC policy client (for Mac local / MuJoCo verification)",
+    )
+    parser.add_argument(
+        "--direct-cameras",
+        action="store_true",
+        help="Open USB cameras directly via OpenCV/pyrealsense2 instead of ROS 2 image topics",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -314,12 +330,24 @@ def main() -> None:
         )
     elif args.ros2:
         backend = ROS2PiperBackend(cfg.robot, cfg.safety, max_speed_rad_s=args.max_speed)
-        cameras = RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
-        policy = HTTPPolicyClient(cfg) if args.http_policy else OpenPIWebSocketClient(cfg)
+        cameras = (
+            RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
+            if args.direct_cameras
+            else ROS2DualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
+        )
+        policy = (
+            HTTPPolicyClient(cfg)
+            if args.http_policy
+            else LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path)
+        )
     else:
         backend = PyAgxArmBackend(cfg.robot, cfg.safety, max_speed_rad_s=args.max_speed)
         cameras = RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
-        policy = HTTPPolicyClient(cfg) if args.http_policy else OpenPIWebSocketClient(cfg)
+        policy = (
+            HTTPPolicyClient(cfg)
+            if args.http_policy
+            else LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path)
+        )
 
     controller = AsyncPiperController(
         cfg=cfg,

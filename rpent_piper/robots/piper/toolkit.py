@@ -8,6 +8,8 @@ Exposes the exact official RPent tool set to the high-level planner & Flash Mode
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import urllib.request
 from dataclasses import dataclass
@@ -95,11 +97,19 @@ class PiperRPentToolkit:
     def segment(self, prompt: str) -> Dict[str, Any]:
         """Call Rented GPU Card 2 (`--sam3-endpoint`) for open-vocabulary object segmentation."""
         state = self._get_env_state_fn()
-        payload = {
+        payload: Dict[str, Any] = {
             "prompt": prompt,
             "camera": "wrist",
             "scene_hint": state.get("sim_ground_truth", None),
         }
+        # Attach base64-encoded wrist RGB PNG when running on live cameras / ROS 2
+        if state.get("wrist_rgb_png_b64"):
+            payload["image_png_b64"] = str(state["wrist_rgb_png_b64"])
+        elif state.get("wrist_rgb") is not None:
+            encoded = _encode_rgb_png_b64(state["wrist_rgb"])
+            if encoded is not None:
+                payload["image_png_b64"] = encoded
+
         req = urllib.request.Request(
             f"{self.cfg.sam3_endpoint.rstrip('/')}/segment",
             data=json.dumps(payload).encode("utf-8"),
@@ -108,6 +118,13 @@ class PiperRPentToolkit:
         )
         with self._http_opener.open(req, timeout=5.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        # If live wrist depth map is available and server returned (u, v) without depth_m, sample robust median depth!
+        if data.get("ok") and "depth_m" not in data and state.get("wrist_depth_m") is not None:
+            sampled = _sample_median_depth_m(
+                state["wrist_depth_m"], float(data["u"]), float(data["v"])
+            )
+            if sampled is not None:
+                data["depth_m"] = sampled
         return data
 
     def back_project(self, u: float, v: float, depth_m: float) -> Dict[str, Any]:
@@ -157,3 +174,40 @@ class PiperRPentToolkit:
 
     def finish(self, summary: str = "completed") -> Dict[str, Any]:
         return {"ok": True, "finished": True, "summary": summary}
+
+
+def _encode_rgb_png_b64(img: Any) -> Optional[str]:
+    """Encode an HxWx3 uint8 RGB array as a base64 PNG string for GPU Card 2 SAM 3 server."""
+    if not hasattr(img, "shape"):
+        return None
+    try:
+        from PIL import Image  # type: ignore
+
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _sample_median_depth_m(
+    depth_map: Any, u: float, v: float, window_radius: int = 3
+) -> Optional[float]:
+    """Sample robust median depth (meters) around pixel (u, v), ignoring zero/invalid D405 pixels."""
+    if not hasattr(depth_map, "shape") or len(depth_map.shape) != 2:
+        return None
+    try:
+        import numpy as np  # type: ignore
+
+        h, w = depth_map.shape
+        cx = max(0, min(w - 1, int(round(u))))
+        cy = max(0, min(h - 1, int(round(v))))
+        y0, y1 = max(0, cy - window_radius), min(h, cy + window_radius + 1)
+        x0, x1 = max(0, cx - window_radius), min(w, cx + window_radius + 1)
+        patch = np.asarray(depth_map[y0:y1, x0:x1], dtype=np.float32)
+        valid = patch[(patch > 0.05) & (patch < 2.0) & np.isfinite(patch)]
+        if valid.size == 0:
+            return None
+        return float(np.median(valid))
+    except Exception:
+        return None
