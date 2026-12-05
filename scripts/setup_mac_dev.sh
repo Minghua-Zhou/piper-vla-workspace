@@ -33,7 +33,10 @@ fi
 
 echo ""
 echo "============================================================"
-echo "Mac 本地开发环境初始化完成！接下来你可以直接运行："
+echo "Mac 本地开发环境初始化完成！若终端提示 command not found: colab，请先执行："
+echo '  echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.zshrc && source ~/.zshrc'
+echo ""
+echo "接下来你可以直接运行："
 echo "  1) 登录 5x Ultra Colab 账号：  colab auth login"
 echo "  2) 跑全部本地单元测试：        .venv/bin/python -m unittest discover -s tests -v"
 echo "  3) 跑 MuJoCo 项目 A 全链路：   .venv/bin/python -m sim_mujoco.verify_project_a_pipeline"

@@ -78,8 +78,10 @@ class SafetyGuard:
         dt: float,
         actual_gripper_m: float | None = None,
         desired_force: float | None = None,
+        actual_joints_rad: Sequence[float] | None = None,
+        max_following_error_rad: float = 0.15,
     ) -> GuardResult:
-        """Clamp target joints to mechanical limits AND per-tick velocity/step bounds."""
+        """Clamp target joints to mechanical limits, per-tick velocity bounds, and anti-windup following error."""
         bounded_target, limit_clamped = self.clamp_joints(desired_joints_rad)
         max_delta = min(
             self.max_speed_rad_s * max(dt, 1e-4),
@@ -88,12 +90,20 @@ class SafetyGuard:
 
         safe_joints: List[float] = []
         speed_clamped = False
-        for cur, tgt in zip(current_joints_rad, bounded_target):
+        for idx, (cur, tgt) in enumerate(zip(current_joints_rad, bounded_target)):
             delta = tgt - float(cur)
             if abs(delta) > max_delta:
                 delta = math.copysign(max_delta, delta)
                 speed_clamped = True
-            safe_joints.append(float(cur) + delta)
+            next_val = float(cur) + delta
+            # Anti-windup bound: never let setpoint drift far ahead of actual physical joint state
+            if actual_joints_rad is not None and max_following_error_rad > 0.0:
+                actual_val = float(actual_joints_rad[idx])
+                lead = next_val - actual_val
+                if abs(lead) > max_following_error_rad:
+                    next_val = actual_val + math.copysign(max_following_error_rad, lead)
+                    speed_clamped = True
+            safe_joints.append(next_val)
 
         # Re-clamp after step integration to guarantee strict limit adherence
         safe_joints, second_clamp = self.clamp_joints(safe_joints)

@@ -43,9 +43,11 @@ datasets/
 *.key
 configs/local_override.yaml
 
-# OS & editor files
+# OS, editor & local third-party artifacts
 .DS_Store
 .vscode/
 .idea/
 logs/
 *.log
+MUJOCO_LOG.TXT
+third_party/

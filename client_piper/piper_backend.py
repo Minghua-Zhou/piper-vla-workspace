@@ -31,6 +31,7 @@ class PiperBackend(ABC):
         self.safety_cfg = safety_cfg
         self.guard = SafetyGuard(robot_cfg, safety_cfg, max_speed_rad_s)
         self._connected = False
+        self._cmd_initialized = False
         self._last_cmd_joints = list(robot_cfg.park_pose_rad)
         self._last_cmd_gripper = robot_cfg.gripper_max_m
 
@@ -64,13 +65,17 @@ class PiperBackend(ABC):
         desired_force: Optional[float] = None,
     ) -> GuardResult:
         state = self.read_state()
+        if not self._cmd_initialized:
+            self._last_cmd_joints = list(state.joints_rad)
+            self._cmd_initialized = True
         res = self.guard.guard_command(
-            current_joints_rad=state.joints_rad,
+            current_joints_rad=self._last_cmd_joints,
             desired_joints_rad=desired_joints_rad,
             desired_gripper_m=desired_gripper_m,
             dt=dt,
             actual_gripper_m=state.gripper_m,
             desired_force=desired_force,
+            actual_joints_rad=state.joints_rad,
         )
         self._write_hardware(res.joints_rad, res.gripper_m, res.gripper_force)
         self._last_cmd_joints = list(res.joints_rad)
@@ -86,6 +91,8 @@ class PiperBackend(ABC):
     ) -> None:
         """Guard-proof cosine-interpolated move from ACTUAL current joint state to goal."""
         state = self.read_state()
+        self._last_cmd_joints = list(state.joints_rad)
+        self._cmd_initialized = True
         target_g = state.gripper_m if gripper_m is None else gripper_m
         traj = self.guard.cosine_trajectory(
             start_joints_rad=state.joints_rad,
@@ -135,9 +142,20 @@ class PiperBackend(ABC):
                 speed_rad_s=self.safety_cfg.homing_speed_rad_s,
                 realtime_sleep=realtime_sleep,
             )
+            # Allow PD servo joints (including low-kp wrist J5) to settle cleanly onto park_pose before releasing
+            dt = 1.0 / self.robot_cfg.control_hz
+            max_settle_steps = max(8, int(round(1.6 * self.robot_cfg.control_hz)))
+            for _ in range(max_settle_steps):
+                self.send_command(self.robot_cfg.park_pose_rad, park_g, dt=dt)
+                cur_q = self.read_state().joints_rad
+                if max(abs(a - b) for a, b in zip(cur_q, self.robot_cfg.park_pose_rad)) < 0.035:
+                    break
+                if realtime_sleep:
+                    time.sleep(dt)
         finally:
             self._disconnect_hardware()
             self._connected = False
+            self._cmd_initialized = False
 
 
 class PyAgxArmBackend(PiperBackend):

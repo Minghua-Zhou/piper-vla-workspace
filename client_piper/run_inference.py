@@ -64,28 +64,32 @@ class AsyncPiperController:
         with self._tick_lock:
             return self._current_tick
 
-    def _dispatch_async_inference(self, capture_tick: int, generation: int) -> None:
-        """Background thread: captures latest cameras + state and queries rented GPU without blocking control loop."""
+    def _dispatch_async_inference(
+        self,
+        capture_tick: int,
+        generation: int,
+        frame: object,
+        state_7d: list[float],
+        prev_tail: Optional[list[list[float]]],
+        est_delay_steps: int,
+    ) -> None:
+        """Background thread: ONLY performs blocking remote GPU network I/O (zero OpenGL / hardware lock)."""
         try:
-            frame = self.cameras.capture()
-            state_7d = self.backend.read_state().as_7d_vector()
-            prev_tail = self.buffer.snapshot_tail()
-            tel = self.buffer.telemetry()
-            est_delay_steps = max(
-                1,
-                int(round((tel.avg_latency_ms / 1000.0) * self.cfg.robot.control_hz)),
-            ) if tel.avg_latency_ms > 0 else 2
             t0 = time.monotonic()
             if isinstance(self.policy, HTTPPolicyClient):
                 chunk = self.policy.infer(
-                    frame=frame,
+                    frame=frame,  # type: ignore[arg-type]
                     state_7d=state_7d,
                     prompt=self.prompt,
                     prev_chunk_tail=prev_tail,
                     delay_steps=est_delay_steps,
                 )
             else:
-                chunk = self.policy.infer(frame=frame, state_7d=state_7d, prompt=self.prompt)
+                chunk = self.policy.infer(
+                    frame=frame,  # type: ignore[arg-type]
+                    state_7d=state_7d,
+                    prompt=self.prompt,
+                )
             latency_ms = (time.monotonic() - t0) * 1000.0
             self.buffer.ingest_chunk(
                 chunk=chunk,
@@ -156,12 +160,22 @@ class AsyncPiperController:
                 with self._tick_lock:
                     self._current_tick = tick
 
-                # 1. Non-blocking prefetch check: spawn background inference if queue <= refill_threshold
+                # 1. Non-blocking prefetch check: capture synchronized (frame, state_7d) on main thread
+                #    (ensures strict timestamp alignment & macOS OpenGL thread safety), then offload ONLY network I/O
                 gen = self.buffer.try_begin_request()
                 if gen is not None:
+                    frame = self.cameras.capture()
+                    state_7d = self.backend.read_state().as_7d_vector()
+                    prev_tail = self.buffer.snapshot_tail()
+                    tel = self.buffer.telemetry()
+                    est_delay_steps = (
+                        max(1, int(round((tel.avg_latency_ms / 1000.0) * self.cfg.robot.control_hz)))
+                        if tel.avg_latency_ms > 0
+                        else 2
+                    )
                     th = threading.Thread(
                         target=self._dispatch_async_inference,
-                        args=(tick, gen),
+                        args=(tick, gen, frame, state_7d, prev_tail, est_delay_steps),
                         daemon=True,
                     )
                     th.start()

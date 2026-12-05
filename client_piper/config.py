@@ -231,8 +231,12 @@ def load_workspace_config(path: str | Path | None = None) -> WorkspaceConfig:
     gr = raw.get("grasp_recovery", {})
 
     cfg = WorkspaceConfig(
-        robot=RobotConfig(**{k: v for k, v in r.items() if hasattr(RobotConfig, k)}),
-        safety=SafetyConfig(**{k: v for k, v in s.items() if hasattr(SafetyConfig, k)}),
+        robot=RobotConfig(
+            **{k: v for k, v in r.items() if k in RobotConfig.__dataclass_fields__}
+        ),
+        safety=SafetyConfig(
+            **{k: v for k, v in s.items() if k in SafetyConfig.__dataclass_fields__}
+        ),
         exterior_camera=_to_camera_spec(
             cams.get("exterior", {}), WorkspaceConfig().exterior_camera
         ),
@@ -240,16 +244,32 @@ def load_workspace_config(path: str | Path | None = None) -> WorkspaceConfig:
             cams.get("wrist", {}), WorkspaceConfig().wrist_camera
         ),
         vla_endpoint=EndpointSpec(
-            **{k: v for k, v in eps.get("vla", {}).items() if hasattr(EndpointSpec, k)}
+            **{
+                k: v
+                for k, v in eps.get("vla", {}).items()
+                if k in EndpointSpec.__dataclass_fields__
+            }
         ),
         sam3_endpoint=EndpointSpec(
-            **{k: v for k, v in eps.get("sam3", {}).items() if hasattr(EndpointSpec, k)}
+            **{
+                k: v
+                for k, v in eps.get("sam3", {}).items()
+                if k in EndpointSpec.__dataclass_fields__
+            }
         ),
         async_chunking=AsyncChunkConfig(
-            **{k: v for k, v in ac.items() if hasattr(AsyncChunkConfig, k)}
+            **{
+                k: v
+                for k, v in ac.items()
+                if k in AsyncChunkConfig.__dataclass_fields__
+            }
         ),
         grasp_recovery=GraspRecoveryConfig(
-            **{k: v for k, v in gr.items() if hasattr(GraspRecoveryConfig, k)}
+            **{
+                k: v
+                for k, v in gr.items()
+                if k in GraspRecoveryConfig.__dataclass_fields__
+            }
         ),
     )
     _validate_config(cfg)
