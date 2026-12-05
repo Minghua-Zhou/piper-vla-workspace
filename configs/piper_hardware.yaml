@@ -1,0 +1,99 @@
+# 松灵单臂 PiPER 硬件、双相机、安全护栏、LeRobot pi05 与双卡分卡部署配置
+# 已严格对齐本机真实数据集: /Users/goldfish/piper_testdata/piper_vla_v2_test (LeRobot v3.0)
+
+robot:
+  model: "piper"
+  firmware: "default"
+  can_interface: "socketcan"
+  can_channel: "can0"
+  can_bitrate: 1000000
+  # ★ 严格匹配真实采数帧率 (manifest.json: fps = 15)
+  control_hz: 15.0
+  num_joints: 6
+  # ★ 严格匹配实测驱动限位 (manifest.json limits, rad)
+  joint_min_rad: [-2.617994, 0.000000, -2.967060, -1.745330, -1.221731, -2.967060]
+  joint_max_rad: [ 2.617994, 3.141593,  0.000000,  1.745330,  1.221731,  2.967060]
+  # 安全停放位姿 (rad) - 退出/Ctrl+C/异常时余弦插值平滑回此位姿再断开
+  park_pose_rad: [0.0, 0.28, -0.35, 0.0, 0.20, 0.0]
+  # 任务就绪观测位姿 (rad) - 贴近真实数据集均值区域 (J2≈1.35, J3≈-0.75)
+  ready_pose_rad: [0.0, 1.25, -0.75, 0.0, 0.35, 0.0]
+  # 夹爪参数 (AgxGripper 单位: 米; manifest 限位 [0.0, 0.10])
+  gripper_min_m: 0.0
+  gripper_max_m: 0.07
+  gripper_default_force: 1.2
+  gripper_max_force: 2.0
+
+safety:
+  # 遵守物理机器人安全规范：默认 <= 0.50 rad/s，硬上限 <= 1.00 rad/s
+  default_max_joint_speed_rad_s: 0.45
+  hard_max_joint_speed_rad_s: 0.90
+  # 15 Hz 下单步周期 66.7ms，0.45 rad/s 对应每步最大位移 0.03 rad
+  max_single_step_rad: 0.045
+  homing_speed_rad_s: 0.35
+  max_continuous_clamp_s: 25.0
+  max_network_stall_s: 2.5
+
+cameras:
+  # 第三视角全局相机：eMeet C960 (真实键名: observation.images.global)
+  exterior:
+    name: "emeet_c960"
+    type: "opencv"
+    device: 0
+    width: 640
+    height: 480
+    fps: 15
+    fourcc: "MJPG"
+    policy_size: [224, 224]
+    openpi_key: "observation.images.global"
+
+  # 腕部近距高精度 RGB-D 相机：Intel RealSense D405 (真实键名: observation.images.wrist)
+  # 真实内参 (来自 depth/calibration/*.json): fx=392.0089, fy=391.3246, cx=321.5117, cy=233.2260
+  wrist:
+    name: "realsense_d405"
+    type: "realsense"
+    serial_number: ""
+    width: 640
+    height: 480
+    fps: 15
+    enable_depth: true
+    policy_size: [224, 224]
+    openpi_key: "observation.images.wrist"
+
+# 分卡部署远程推理端点（Linux 控臂机通过 ssh_tunnels.sh 映射）
+endpoints:
+  # 租用 GPU 卡 1：PyTorch LeRobot 原生 pi05 推理服务 (lerobot-policy-server / RTC)
+  vla:
+    host: "127.0.0.1"
+    port: 8000
+    timeout_s: 3.0
+  # 租用 GPU 卡 2（项目 B）：PyTorch SAM 3 视觉分割定位服务
+  sam3:
+    host: "127.0.0.1"
+    port: 8001
+    timeout_s: 5.0
+
+# 异步动作块缓冲与 RTC 参数 (针对 15 Hz 采数频率校准!)
+async_chunking:
+  # 15 Hz 下 50 步 = 3.33 秒视野；常见执行视界 15 步 = 1.0 秒
+  chunk_size: 50
+  # 剩余 <= 12 步 (0.8s) 时后台线程提前向租卡 1 发起异步推理
+  refill_threshold: 12
+  blend_steps: 4
+  compensate_latency: true
+  max_skip_steps: 10
+  # ★ 与真实数据集 stats.json 严格一致：绝对 6 轴弧度 + 绝对夹爪米制
+  action_mode: "absolute_joint"
+
+# 项目 A：抓取失败检测与自动恢复状态机 (按真实蓝方块宽度 ~27mm 校准!)
+grasp_recovery:
+  enabled: true
+  # 当策略命令夹爪闭合至 <= 34mm 时进入抓取监控
+  close_cmd_threshold_m: 0.034
+  # 若实际夹爪宽度坍缩至 <= 10mm (远小于 27mm 方块)，判定为空抓或中途滑落
+  empty_width_threshold_m: 0.010
+  # 15 Hz 下连续 4 帧 (~267ms) 防误报确认
+  confirm_frames: 4
+  detect_mid_transit_drop: true
+  retreat_j2_delta_rad: -0.22
+  retreat_j3_delta_rad: 0.22
+  max_retries: 3

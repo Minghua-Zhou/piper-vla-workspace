@@ -1,0 +1,51 @@
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.uv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Large model weights, checkpoints, datasets & recordings (NEVER commit to GitHub!)
+checkpoints/
+weights/
+models/
+outputs/
+datasets/
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.bin
+*.onnx
+*.engine
+*.mp4
+*.avi
+*.mkv
+*.parquet
+*.h5
+*.hdf5
+*.bag
+*.mcap
+*.db3
+*.tar
+*.tar.gz
+*.zip
+
+# Secrets, tokens & local machine overrides
+.env
+.env.*
+*.pem
+*.key
+configs/local_override.yaml
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+logs/
+*.log

@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from client_piper.async_chunk_buffer import AsyncChunkBuffer
+from client_piper.cameras import CameraRig, MockCameraRig, RealDualCameraRig
+from client_piper.config import WorkspaceConfig, load_workspace_config
+from client_piper.grasp_recovery import GraspRecoveryMonitor, GraspState
+from client_piper.lerobot_rtc_client import HTTPPolicyClient
+from client_piper.piper_backend import MockPiperBackend, PiperBackend, PyAgxArmBackend
+from client_piper.policy_client import MockPolicyClient, OpenPIWebSocketClient, PolicyClient
+from client_piper.ros2_piper_backend import ROS2PiperBackend
+
+
+@dataclass
+class RunSummary:
+    total_ticks: int
+    chunks_ingested: int
+    avg_latency_ms: float
+    recoveries_triggered: int
+    stall_ticks: int
+    peak_joint_speed_rad_s: float
+    stopped_reason: str
+
+
+class AsyncPiperController:
+    """Closed-loop single-arm PiPER runner with async chunk buffering, safety guards & grasp recovery."""
+
+    def __init__(
+        self,
+        cfg: WorkspaceConfig,
+        backend: PiperBackend,
+        cameras: CameraRig,
+        policy: PolicyClient,
+        prompt: str,
+        realtime_sleep: bool = True,
+    ) -> None:
+        self.cfg = cfg
+        self.backend = backend
+        self.cameras = cameras
+        self.policy = policy
+        self.prompt = prompt
+        self.realtime_sleep = realtime_sleep
+
+        self.buffer = AsyncChunkBuffer(cfg.async_chunking)
+        self.recovery = GraspRecoveryMonitor(cfg.grasp_recovery, cfg.robot)
+        self._stop_event = threading.Event()
+        self._tick_lock = threading.Lock()
+        self._current_tick = 0
+        self._last_cmd_7d = list(cfg.robot.ready_pose_rad) + [cfg.robot.gripper_max_m]
+        self._worker_threads: list[threading.Thread] = []
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _get_tick(self) -> int:
+        with self._tick_lock:
+            return self._current_tick
+
+    def _dispatch_async_inference(self, capture_tick: int, generation: int) -> None:
+        """Background thread: captures latest cameras + state and queries rented GPU without blocking control loop."""
+        try:
+            frame = self.cameras.capture()
+            state_7d = self.backend.read_state().as_7d_vector()
+            prev_tail = self.buffer.snapshot_tail()
+            tel = self.buffer.telemetry()
+            est_delay_steps = max(
+                1,
+                int(round((tel.avg_latency_ms / 1000.0) * self.cfg.robot.control_hz)),
+            ) if tel.avg_latency_ms > 0 else 2
+            t0 = time.monotonic()
+            if isinstance(self.policy, HTTPPolicyClient):
+                chunk = self.policy.infer(
+                    frame=frame,
+                    state_7d=state_7d,
+                    prompt=self.prompt,
+                    prev_chunk_tail=prev_tail,
+                    delay_steps=est_delay_steps,
+                )
+            else:
+                chunk = self.policy.infer(frame=frame, state_7d=state_7d, prompt=self.prompt)
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            self.buffer.ingest_chunk(
+                chunk=chunk,
+                capture_tick=capture_tick,
+                current_tick=self._get_tick(),
+                latency_ms=latency_ms,
+                generation=generation,
+                last_commanded=self._last_cmd_7d,
+            )
+        except Exception as exc:
+            self.buffer.abort_request(generation)
+            print(f"[AsyncWorker] Remote inference error: {exc}", file=sys.stderr)
+
+    def _execute_recovery_maneuver(self, retreat_pose_rad: list[float], reason: str) -> None:
+        print(f"[Recovery] {reason} -> Clearing buffer, retreating & re-staging for retry...")
+        self.buffer.clear()
+        if isinstance(self.policy, MockPolicyClient):
+            self.policy.reset_phase()
+
+        # 1. Open gripper to avoid dragging partial objects and lift smoothly upward
+        self.backend.smooth_move_to(
+            retreat_pose_rad,
+            gripper_m=self.cfg.robot.gripper_max_m,
+            speed_rad_s=self.cfg.safety.homing_speed_rad_s,
+            realtime_sleep=self.realtime_sleep,
+        )
+        # 2. Return smoothly to ready_pose so pi0.5 sees a clean in-distribution pre-grasp view
+        self.backend.smooth_move_to(
+            self.cfg.robot.ready_pose_rad,
+            gripper_m=self.cfg.robot.gripper_max_m,
+            speed_rad_s=self.cfg.safety.homing_speed_rad_s,
+            realtime_sleep=self.realtime_sleep,
+        )
+        self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [
+            self.cfg.robot.gripper_max_m
+        ]
+        self.recovery.reset_for_new_attempt()
+
+    def run(self, duration_s: float = 30.0) -> RunSummary:
+        dt = 1.0 / self.cfg.robot.control_hz
+        max_ticks = max(1, int(duration_s * self.cfg.robot.control_hz))
+        stopped_reason = "completed"
+        recoveries_triggered = 0
+
+        self.backend.connect()
+        self.cameras.start()
+
+        try:
+            print(
+                f"[Controller] Smoothly moving to ready_pose at <= {self.cfg.safety.homing_speed_rad_s:.2f} rad/s..."
+            )
+            self.backend.smooth_move_to(
+                self.cfg.robot.ready_pose_rad,
+                gripper_m=self.cfg.robot.gripper_max_m,
+                speed_rad_s=self.cfg.safety.homing_speed_rad_s,
+                realtime_sleep=self.realtime_sleep,
+            )
+            self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [
+                self.cfg.robot.gripper_max_m
+            ]
+
+            for tick in range(1, max_ticks + 1):
+                if self._stop_event.is_set():
+                    stopped_reason = "signal_stop"
+                    break
+
+                loop_t0 = time.monotonic()
+                with self._tick_lock:
+                    self._current_tick = tick
+
+                # 1. Non-blocking prefetch check: spawn background inference if queue <= refill_threshold
+                gen = self.buffer.try_begin_request()
+                if gen is not None:
+                    th = threading.Thread(
+                        target=self._dispatch_async_inference,
+                        args=(tick, gen),
+                        daemon=True,
+                    )
+                    th.start()
+                    self._worker_threads.append(th)
+
+                # 2. Pop next scheduled 7-DoF action WITHOUT EVER BLOCKING motor heartbeat
+                action_7d, from_buf, stall_s = self.buffer.pop_next(
+                    fallback_action=self._last_cmd_7d
+                )
+                if not from_buf and stall_s > self.cfg.safety.max_network_stall_s:
+                    stopped_reason = f"network_stall_timeout ({stall_s:.2f}s)"
+                    print(f"[Watchdog] {stopped_reason} -> aborting safely to park pose.")
+                    break
+
+                # 3. Apply action mode (absolute vs delta) + SafetyGuard velocity/limit clamping
+                if self.cfg.async_chunking.action_mode == "delta_joint" and from_buf:
+                    cur_state = self.backend.read_state()
+                    target_joints = [
+                        c + d for c, d in zip(cur_state.joints_rad, action_7d[:6])
+                    ]
+                    target_gripper = action_7d[6]
+                else:
+                    target_joints = action_7d[:6]
+                    target_gripper = action_7d[6]
+
+                guard_res = self.backend.send_command(
+                    desired_joints_rad=target_joints,
+                    desired_gripper_m=target_gripper,
+                    dt=dt,
+                )
+                self._last_cmd_7d = list(guard_res.joints_rad) + [guard_res.gripper_m]
+
+                # 4. Grasp failure monitor (detects empty grasps & mid-transit drops)
+                cur_state = self.backend.read_state()
+                decision = self.recovery.update(
+                    cmd_gripper_m=guard_res.gripper_m,
+                    actual_gripper_m=cur_state.gripper_m,
+                    current_joints_rad=cur_state.joints_rad,
+                )
+                if decision.trigger_recovery and decision.retreat_pose_rad is not None:
+                    recoveries_triggered += 1
+                    self._execute_recovery_maneuver(
+                        decision.retreat_pose_rad, decision.reason
+                    )
+                elif decision.state == GraspState.EXHAUSTED:
+                    stopped_reason = f"recovery_exhausted: {decision.reason}"
+                    print(f"[Recovery] {stopped_reason}")
+                    break
+
+                if tick % int(max(1, self.cfg.robot.control_hz)) == 0:
+                    tel = self.buffer.telemetry()
+                    print(
+                        f"[Tick {tick:04d}] buf={tel.remaining_steps:02d} "
+                        f"chunks={tel.total_chunks_ingested} "
+                        f"lat={tel.last_latency_ms:5.1f}ms "
+                        f"skip={tel.last_skipped_steps:02d} "
+                        f"grasp={decision.state.value} "
+                        f"grip={cur_state.gripper_m*1000:4.1f}mm"
+                    )
+
+                if self.realtime_sleep:
+                    rem = dt - (time.monotonic() - loop_t0)
+                    if rem > 0:
+                        time.sleep(rem)
+        finally:
+            # Wait briefly for any active inference thread so exit logs stay clean
+            for th in self._worker_threads:
+                th.join(timeout=0.3)
+            self.cameras.stop()
+            print("[Controller] Executing guard-proof smooth park before disconnecting...")
+            self.backend.safe_park_and_disconnect(
+                release_gripper_at_park=True,
+                realtime_sleep=self.realtime_sleep,
+            )
+
+        tel = self.buffer.telemetry()
+        peak_speed = (
+            self.backend.peak_joint_speed_rad_s
+            if isinstance(self.backend, MockPiperBackend)
+            else 0.0
+        )
+        return RunSummary(
+            total_ticks=self._get_tick(),
+            chunks_ingested=tel.total_chunks_ingested,
+            avg_latency_ms=tel.avg_latency_ms,
+            recoveries_triggered=recoveries_triggered,
+            stall_ticks=tel.total_stall_ticks,
+            peak_joint_speed_rad_s=peak_speed,
+            stopped_reason=stopped_reason,
+        )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Single-arm AgileX PiPER Asynchronous OpenPI pi0.5 Controller"
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--mock", action="store_true", help="Run full simulation on Mac without hardware")
+    mode.add_argument("--ros2", action="store_true", help="Run on Ubuntu ROS 2 Jazzy host (/feedback -> /control/joint_states)")
+    mode.add_argument("--real", action="store_true", help="Run direct pyAgxArm CAN0 backend on Linux host")
+    parser.add_argument("--http-policy", action="store_true", help="Use HTTP JSON-RPC policy client (local/test server)")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/piper_hardware.yaml"),
+        help="Path to piper_hardware.yaml",
+    )
+    parser.add_argument("--prompt", type=str, default="pick up the object", help="Language prompt for pi0.5")
+    parser.add_argument("--duration", type=float, default=15.0, help="Run duration in seconds")
+    parser.add_argument("--max-speed", type=float, default=None, help="Override joint speed cap (<= 1.0 rad/s)")
+    parser.add_argument(
+        "--inject-empty-grasp",
+        action="store_true",
+        help="[Mock only] Inject an empty grasp on attempt 1 to test automatic recovery",
+    )
+    parser.add_argument("--mock-latency-ms", type=float, default=95.0, help="[Mock only] Simulated remote GPU RTT")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_workspace_config(args.config)
+
+    if args.mock:
+        backend: PiperBackend = MockPiperBackend(
+            cfg.robot,
+            cfg.safety,
+            max_speed_rad_s=args.max_speed,
+            inject_empty_grasp_attempts=1 if args.inject_empty_grasp else 0,
+        )
+        cameras: CameraRig = MockCameraRig(cfg.exterior_camera, cfg.wrist_camera)
+        policy: PolicyClient = (
+            HTTPPolicyClient(cfg)
+            if args.http_policy
+            else MockPolicyClient(cfg, mean_latency_ms=args.mock_latency_ms)
+        )
+    elif args.ros2:
+        backend = ROS2PiperBackend(cfg.robot, cfg.safety, max_speed_rad_s=args.max_speed)
+        cameras = RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
+        policy = HTTPPolicyClient(cfg) if args.http_policy else OpenPIWebSocketClient(cfg)
+    else:
+        backend = PyAgxArmBackend(cfg.robot, cfg.safety, max_speed_rad_s=args.max_speed)
+        cameras = RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
+        policy = HTTPPolicyClient(cfg) if args.http_policy else OpenPIWebSocketClient(cfg)
+
+    controller = AsyncPiperController(
+        cfg=cfg,
+        backend=backend,
+        cameras=cameras,
+        policy=policy,
+        prompt=args.prompt,
+    )
+
+    def _handle_signal(signum: int, _frame: Optional[object]) -> None:
+        print(f"\n[Signal {signum}] Graceful stop requested — will smoothly park before exit...")
+        controller.request_stop()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    summary = controller.run(duration_s=args.duration)
+    print(
+        f"[Done] reason={summary.stopped_reason} | ticks={summary.total_ticks} | "
+        f"chunks={summary.chunks_ingested} | avg_lat={summary.avg_latency_ms:.1f}ms | "
+        f"recoveries={summary.recoveries_triggered} | peak_speed={summary.peak_joint_speed_rad_s:.3f} rad/s"
+    )
+
+
+if __name__ == "__main__":
+    main()
