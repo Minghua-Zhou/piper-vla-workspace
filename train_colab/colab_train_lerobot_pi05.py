@@ -147,12 +147,18 @@ def main() -> None:
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if hf_token and not args.dry_run:
         try:
-            from huggingface_hub import login  # type: ignore
+            from huggingface_hub import HfApi, login  # type: ignore
 
             login(token=hf_token, add_to_git_credential=False)
             print("[HF] Authenticated with HF_TOKEN for private Hub access.", flush=True)
+            # Ensure LeRobot v3.0 codebase version tag exists on Hub datasets uploaded via `hf upload`
+            if not args.dataset_root and "/" in args.dataset_repo_id:
+                HfApi(token=hf_token).create_tag(
+                    args.dataset_repo_id, tag="v3.0", repo_type="dataset", exist_ok=True
+                )
+                print(f"[HF] Verified dataset tag `v3.0` on {args.dataset_repo_id}.", flush=True)
         except Exception as exc:
-            print(f"[Warn] huggingface_hub.login skipped ({exc}); relying on HF_TOKEN env var.", flush=True)
+            print(f"[Warn] HF auth/tag step note: {exc}", flush=True)
 
     # 1. Persistent output directory (prefer mounted Google Drive if available)
     out_base = args.output_base_dir
