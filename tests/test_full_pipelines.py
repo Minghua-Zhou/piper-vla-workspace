@@ -334,9 +334,10 @@ class TestPiperFullPipelines(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("colab new -s piper-pi05-ci_smoke --gpu L4", proc.stdout)
+            self.assertIn("colab new -s piper-pi05-ci_smoke --gpu A100 (fallback --gpu L4)", proc.stdout)
             self.assertIn("av>=14.2.0,<17.0.0", proc.stdout)
-            self.assertIn("colab ssh -s piper-pi05-ci_smoke -- python3 -u /content/workspace/colab_train_lerobot_pi05.py", proc.stdout)
+            self.assertIn("colab exec -s piper-pi05-ci_smoke --timeout 0 -> python3 -u /content/workspace/colab_train_lerobot_pi05.py", proc.stdout)
+            self.assertIn("colab download -s piper-pi05-ci_smoke /content/workspace/ci_smoke_status.txt", proc.stdout)
             self.assertIn("KEEP_ON_FAILURE=true", proc.stdout)
 
     def test_10_project_b_runtime_bridge_and_empty_grasp_detection(self) -> None:

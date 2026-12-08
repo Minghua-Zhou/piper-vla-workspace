@@ -16,8 +16,10 @@ import os
 import shutil
 import subprocess
 import tarfile
+import threading
+import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 
 def run_cmd(
@@ -80,6 +82,64 @@ def archive_checkpoint(output_dir: Path, export_archive: Path, dry_run: bool) ->
         tar.add(target, arcname="pretrained_model")
     size_mb = export_archive.stat().st_size / (1024 * 1024)
     print(f"[Export] Packaged final PyTorch pi05 checkpoint: {export_archive} ({size_mb:.1f} MB)", flush=True)
+
+
+def start_checkpoint_backup_thread(
+    output_dir: Path,
+    push_to_hub_repo: str,
+    hf_token: str,
+    stop_event: threading.Event,
+) -> Optional[threading.Thread]:
+    """Watch `output_dir/checkpoints/<step>/pretrained_model` and mirror each milestone LoRA to HF."""
+    if not push_to_hub_repo or not hf_token:
+        return None
+
+    uploaded: Set[str] = set()
+
+    def _worker() -> None:
+        try:
+            from huggingface_hub import HfApi  # type: ignore
+
+            api = HfApi(token=hf_token)
+        except Exception as exc:
+            print(f"[BackupWarn] Cannot init HfApi for checkpoint mirroring: {exc}", flush=True)
+            return
+
+        ckpt_root = output_dir / "checkpoints"
+        while not stop_event.is_set():
+            if ckpt_root.exists():
+                for step_dir in sorted(ckpt_root.iterdir()):
+                    if not step_dir.is_dir() or step_dir.name == "last" or step_dir.name in uploaded:
+                        continue
+                    model_dir = step_dir / "pretrained_model"
+                    # Wait until adapter/model weights and config exist and settle
+                    has_weights = (
+                        (model_dir / "adapter_model.safetensors").exists()
+                        or (model_dir / "model.safetensors").exists()
+                    )
+                    if not (model_dir.exists() and has_weights and (model_dir / "config.json").exists()):
+                        continue
+                    time.sleep(5.0)
+                    try:
+                        api.upload_folder(
+                            folder_path=str(model_dir),
+                            repo_id=push_to_hub_repo,
+                            path_in_repo=f"checkpoints/{step_dir.name}",
+                            repo_type="model",
+                            commit_message=f"Auto-backup milestone checkpoint {step_dir.name}",
+                        )
+                        uploaded.add(step_dir.name)
+                        print(
+                            f"[HF Backup] Mirrored checkpoint {step_dir.name} -> {push_to_hub_repo}/checkpoints/{step_dir.name}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"[HF BackupWarn] Failed uploading {step_dir.name} (will retry): {exc}", flush=True)
+            stop_event.wait(30.0)
+
+    t = threading.Thread(target=_worker, name="hf-ckpt-backup", daemon=True)
+    t.start()
+    return t
 
 
 def parse_args() -> argparse.Namespace:
@@ -240,12 +300,27 @@ def main() -> None:
     if args.resume:
         train_cmd.append("--resume=true")
 
-    run_cmd(
-        train_cmd,
-        cwd=lerobot_dir,
-        env={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
-        dry_run=args.dry_run,
-    )
+    stop_backup = threading.Event()
+    backup_thread: Optional[threading.Thread] = None
+    if not args.dry_run and args.push_to_hub_repo and hf_token:
+        backup_thread = start_checkpoint_backup_thread(
+            output_dir=output_dir,
+            push_to_hub_repo=args.push_to_hub_repo,
+            hf_token=hf_token,
+            stop_event=stop_backup,
+        )
+
+    try:
+        run_cmd(
+            train_cmd,
+            cwd=lerobot_dir,
+            env={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+            dry_run=args.dry_run,
+        )
+    finally:
+        stop_backup.set()
+        if backup_thread is not None:
+            backup_thread.join(timeout=15.0)
 
     # 5. Export final checkpoint tarball for Mac download
     archive_checkpoint(output_dir, args.export_archive, dry_run=args.dry_run)
