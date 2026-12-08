@@ -84,7 +84,7 @@ if [[ "${HIGH_MEM}" == "true" ]]; then
 fi
 
 SSH_OPTS=(
-  -o "ProxyCommand=colab ssh --proxy-mode -s ${SESSION_NAME}"
+  -o "ProxyCommand=colab ssh --force --proxy-mode -s ${SESSION_NAME}"
   -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR
@@ -136,22 +136,28 @@ else
   colab "${NEW_ARGS[@]}"
 fi
 
-echo "[2/5] 【依赖前置自检】先安装 lerobot[pi] + peft + av<17 并校验 lerobot-train 可启动（失败不浪费上传时间）..."
-colab ssh -s "${SESSION_NAME}" -- "set -e
+echo "[2/5] 【依赖前置自检】检查/安装 lerobot[pi] + peft + av<17 并校验 lerobot-train 可启动..."
+colab ssh --force -s "${SESSION_NAME}" -- "set -e
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-if [ ! -d /content/lerobot ]; then
-  git clone --depth 1 https://github.com/huggingface/lerobot.git /content/lerobot
-fi
-cd /content/lerobot
-pip install -q -e '.[pi]' peft 'av>=14.2.0,<17.0.0'
-lerobot-train --help >/dev/null
-echo '[Preflight OK] lerobot + PyAV<17 + CUDA 环境全部就绪！'"
+if command -v lerobot-train >/dev/null 2>&1 && lerobot-train --help >/dev/null 2>&1; then
+  echo '[Preflight OK] 已复用到就绪的 lerobot + PyAV<17 环境，0 秒跳过重装！'
+else
+  if [ ! -d /content/lerobot ]; then
+    git clone --depth 1 https://github.com/huggingface/lerobot.git /content/lerobot
+  fi
+  cd /content/lerobot
+  pip install -q -e '.[pi]' peft 'av>=14.2.0,<17.0.0'
+  lerobot-train --help >/dev/null
+  echo '[Preflight OK] lerobot + PyAV<17 + CUDA 环境全部就绪！'
+fi"
+sleep 2
 
 if [[ -n "${LOCAL_DATASET_DIR}" ]]; then
-  if colab ssh -s "${SESSION_NAME}" -- "test -f '${REMOTE_DATASET_ROOT}/meta/info.json' && test -f '${REMOTE_DATASET_ROOT}/data/chunk-000/file-000.parquet'" >/dev/null 2>&1; then
+  if colab ssh --force -s "${SESSION_NAME}" -- "test -f '${REMOTE_DATASET_ROOT}/meta/info.json' && test -f '${REMOTE_DATASET_ROOT}/data/chunk-000/file-000.parquet'" >/dev/null 2>&1; then
     echo "[3/5] 远端 '${REMOTE_DATASET_ROOT}' 数据集已完整存在 -> 0 秒跳过上传！"
   else
     echo "[3/5] 通过 colab ssh 隧道流式直传本地数据集 ($(du -sh "${LOCAL_DATASET_DIR}" | awk '{print $1}')) 到 Colab..."
+    sleep 2
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "${LOCAL_DATASET_DIR}" . | \
       ssh "${SSH_OPTS[@]}" root@colab-runtime "mkdir -p '${REMOTE_DATASET_ROOT}' && tar -xf - -C '${REMOTE_DATASET_ROOT}'"
     echo "[3/5] 数据集传输完成！"
@@ -161,7 +167,9 @@ else
 fi
 
 echo "[4/5] 上传训练驱动脚本并启动 LeRobot 原生 pi05 LoRA 训练..."
+sleep 2
 ssh "${SSH_OPTS[@]}" root@colab-runtime "mkdir -p /content/workspace && cat > /content/workspace/colab_train_lerobot_pi05.py" < train_colab/colab_train_lerobot_pi05.py
+sleep 2
 
 REMOTE_RUN="python3 -u /content/workspace/colab_train_lerobot_pi05.py"
 for arg in "${PY_ARGS[@]}"; do
@@ -171,9 +179,10 @@ if [[ -n "${HF_TOKEN:-}" ]]; then
   REMOTE_RUN="HF_TOKEN=$(printf '%q' "${HF_TOKEN}") ${REMOTE_RUN}"
 fi
 
-colab ssh -s "${SESSION_NAME}" -- "${REMOTE_RUN}"
+colab ssh --force -s "${SESSION_NAME}" -- "${REMOTE_RUN}"
 
 echo "[5/5] 通过 SSH 流式拉取最终 PyTorch LoRA 权重归档到 Mac: ${LOCAL_ARCHIVE}"
+sleep 2
 ssh "${SSH_OPTS[@]}" root@colab-runtime "cat '${REMOTE_ARCHIVE}'" > "${LOCAL_ARCHIVE}"
 TRAIN_SUCCEEDED="true"
 
