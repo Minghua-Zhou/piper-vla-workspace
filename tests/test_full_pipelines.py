@@ -59,7 +59,7 @@ class TestPiperFullPipelines(unittest.TestCase):
         self.assertEqual(self.cfg.robot.num_joints, 6)
         # Ensure YAML list overrides (default_factory fields) are actually loaded, not silently dropped!
         self.assertEqual(self.cfg.robot.park_pose_rad, [0.0, 0.28, -0.35, 0.0, 0.20, 0.0])
-        self.assertEqual(self.cfg.robot.ready_pose_rad, [0.0, 1.25, -0.75, 0.0, 0.35, 0.0])
+        self.assertEqual(self.cfg.robot.ready_pose_rad, [-0.04, 0.39, -0.13, 0.05, 0.75, -0.13])
         self.assertAlmostEqual(self.cfg.robot.joint_min_rad[0], -2.617994, places=5)
         self.assertAlmostEqual(self.cfg.robot.joint_max_rad[1], 3.141593, places=5)
         self.assertEqual(self.cfg.exterior_camera.openpi_key, "observation.images.global")
