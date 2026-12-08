@@ -319,7 +319,7 @@ class TestPiperFullPipelines(unittest.TestCase):
         self.assertEqual(obs["task"], "put cube")
         self.assertEqual(len(obs["observation.state"]), 7)
 
-        # Verify colab_launch.sh dry-run emits exact google-colab-cli 0.8.1 flags (--timeout 0 --keep -s)
+        # Verify colab_launch.sh dry-run emits exact google-colab-cli 0.8.1 commands (both HF & local stream modes)
         env = os.environ.copy()
         env["DATASET_REPO_ID"] = "user/piper_vla_v2_clean"
         env["JOB_NAME"] = "ci_smoke"
@@ -334,8 +334,8 @@ class TestPiperFullPipelines(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("colab run --gpu A100 --timeout 0 --keep -s piper-pi05-ci_smoke", proc.stdout)
-            self.assertIn("colab download -s piper-pi05-ci_smoke", proc.stdout)
+            self.assertIn("colab new -s piper-pi05-ci_smoke --gpu A100 --high-mem", proc.stdout)
+            self.assertIn("colab ssh -s piper-pi05-ci_smoke -- python3 -u /content/workspace/colab_train_lerobot_pi05.py", proc.stdout)
             self.assertIn("colab log -s piper-pi05-ci_smoke", proc.stdout)
             self.assertIn("colab stop -s piper-pi05-ci_smoke", proc.stdout)
 
