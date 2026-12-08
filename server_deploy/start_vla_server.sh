@@ -47,7 +47,7 @@ elif python3 -c "import lerobot.async_inference.policy_server" >/dev/null 2>&1; 
     --fps="${FPS}"
 else
   echo "[Error] 未检测到官方 LeRobot 远程推理模块。请先在租卡 1 上安装："
-  echo '  pip install "lerobot[pi,remote]" grpcio   # LeRobot v0.7+'
-  echo '  # 或旧版：pip install "lerobot[pi,async]" grpcio'
+  echo '  git clone --depth 1 https://github.com/huggingface/lerobot.git ~/lerobot'
+  echo '  cd ~/lerobot && pip install -e ".[pi,remote]" peft grpcio "av>=14.2.0,<17.0.0"'
   exit 1
 fi

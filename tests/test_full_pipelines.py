@@ -243,12 +243,12 @@ class TestPiperFullPipelines(unittest.TestCase):
         self.assertIn("augment_dataset_quantile_stats.py", proc.stdout)
 
     def test_08_ros2_cameras_and_backend_message_contract(self) -> None:
-        # 1. Verify ROS 2 topics loaded from piper_hardware.yaml
-        self.assertEqual(self.cfg.exterior_camera.ros2_rgb_topic, "/global_cam/image_raw")
-        self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/wrist_cam/color/image_raw")
+        # 1. Verify ROS 2 topics loaded from piper_hardware.yaml (matching real Linux [piper.global.c960] & [piper.wrist])
+        self.assertEqual(self.cfg.exterior_camera.ros2_rgb_topic, "/piper/global/image_raw")
+        self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/piper/wrist/color/image_rect_raw")
         self.assertEqual(
             self.cfg.wrist_camera.ros2_depth_topic,
-            "/wrist_cam/aligned_depth_to_color/image_raw",
+            "/piper/wrist/depth/image_rect_raw",
         )
 
         # 2. Verify ROS 2 JointState + PoseStamped parsing on ROS2PiperBackend

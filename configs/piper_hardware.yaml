@@ -1,5 +1,5 @@
 # 松灵单臂 PiPER 硬件、双相机、安全护栏、LeRobot pi05 与双卡分卡部署配置
-# 已严格对齐本机真实数据集: /Users/goldfish/piper_testdata/piper_vla_v2_test (LeRobot v3.0)
+# 已严格对齐正式 101 条真实数据集: goldfish333/piper_joycon_v1 (LeRobot v3.0, 108,206 帧)
 
 robot:
   model: "piper"
@@ -15,7 +15,7 @@ robot:
   joint_max_rad: [ 2.617994, 3.141593,  0.000000,  1.745330,  1.221731,  2.967060]
   # 安全停放位姿 (rad) - 退出/Ctrl+C/异常时余弦插值平滑回此位姿再断开
   park_pose_rad: [0.0, 0.28, -0.35, 0.0, 0.20, 0.0]
-  # 任务就绪观测位姿 (rad) - 严格对齐实采 90 集起始中位姿态 (确保真机推理首帧落在训练分布内)
+  # 任务就绪观测位姿 (rad) - 严格对齐实采 101 集起始中位姿态 (确保真机推理首帧落在训练分布内)
   ready_pose_rad: [-0.04, 0.39, -0.13, 0.05, 0.75, -0.13]
   # 夹爪参数 (AgxGripper 单位: 米; manifest 限位 [0.0, 0.10])
   gripper_min_m: 0.0
@@ -35,11 +35,12 @@ safety:
 
 cameras:
   # 第三视角全局相机：eMeet C960 (真实键名: observation.images.global)
+  # 对齐 Linux 宿主机 c960.launch.py 真实节点命名空间 [piper.global.c960]
   exterior:
     name: "emeet_c960"
     type: "opencv"
     device: 0
-    ros2_rgb_topic: "/global_cam/image_raw"
+    ros2_rgb_topic: "/piper/global/image_raw"
     width: 640
     height: 480
     fps: 15
@@ -48,13 +49,14 @@ cameras:
     openpi_key: "observation.images.global"
 
   # 腕部近距高精度 RGB-D 相机：Intel RealSense D405 (真实键名: observation.images.wrist)
-  # 真实内参 (来自 depth/calibration/*.json): fx=392.0089, fy=391.3246, cx=321.5117, cy=233.2260
+  # 对齐 Linux 宿主机 wrist_existing.launch.py 真实节点命名空间 [piper.wrist] 与 calibration JSON
+  # 真实内参: fx=392.0089, fy=391.3246, cx=321.5117, cy=233.2260
   wrist:
     name: "realsense_d405"
     type: "realsense"
     serial_number: ""
-    ros2_rgb_topic: "/wrist_cam/color/image_raw"
-    ros2_depth_topic: "/wrist_cam/aligned_depth_to_color/image_raw"
+    ros2_rgb_topic: "/piper/wrist/color/image_rect_raw"
+    ros2_depth_topic: "/piper/wrist/depth/image_rect_raw"
     width: 640
     height: 480
     fps: 15
