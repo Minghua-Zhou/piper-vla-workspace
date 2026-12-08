@@ -24,7 +24,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
 GPU_TYPE="${GPU_TYPE:-A100}"                      # 5x Ultra 推荐 A100 (40G/80G) 或 H100 (80G)
-HIGH_MEM="${HIGH_MEM:-true}"
+HIGH_MEM="${HIGH_MEM:-false}"                     # 默认 Standard 避免 A100/H100 High-RAM 稀缺报 503（标配已有 83GB+ 内存）
 LOCAL_DATASET_DIR="${LOCAL_DATASET_DIR:-}"        # 方式 1：本机已合并的 LeRobot v3.0 目录
 DATASET_REPO_ID="${DATASET_REPO_ID:-local/piper_joycon_v1}"
 JOB_NAME="${JOB_NAME:-piper_pi05_lora_v1}"

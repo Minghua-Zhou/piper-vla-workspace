@@ -334,7 +334,7 @@ class TestPiperFullPipelines(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("colab new -s piper-pi05-ci_smoke --gpu A100 --high-mem", proc.stdout)
+            self.assertIn("colab new -s piper-pi05-ci_smoke --gpu A100", proc.stdout)
             self.assertIn("colab ssh -s piper-pi05-ci_smoke -- python3 -u /content/workspace/colab_train_lerobot_pi05.py", proc.stdout)
             self.assertIn("colab log -s piper-pi05-ci_smoke", proc.stdout)
             self.assertIn("colab stop -s piper-pi05-ci_smoke", proc.stdout)
