@@ -26,6 +26,8 @@ JOB_NAME="${JOB_NAME:-piper_pi05_lora_v1}"
 STEPS="${STEPS:-20000}"
 BATCH_SIZE="${BATCH_SIZE:-0}"                     # 0 = 按显存自动选 (80G->32, 40G->16, 24G L4->8)
 LORA_R="${LORA_R:-0}"                             # 0 = 按显存自动选 (80G->64, <=40G->32)
+SKIP_QUANTILE_AUGMENT="${SKIP_QUANTILE_AUGMENT:-true}"  # 合并集已自带 q01..q99，默认跳过冗余重算
+RESUME="${RESUME:-false}"                         # 断线后可设 RESUME=true 从最近 2500 步断点续训
 PUSH_TO_HUB_REPO="${PUSH_TO_HUB_REPO:-}"          # 可选：训完直推 HF 私有库
 LOCAL_OUT_DIR="${LOCAL_OUT_DIR:-./checkpoints/${JOB_NAME}}"
 SESSION_NAME="${SESSION_NAME:-piper-pi05-${JOB_NAME}}"
@@ -64,7 +66,13 @@ PY_ARGS=(
   --export-archive "${REMOTE_ARCHIVE}"
 )
 if [[ -n "${LOCAL_DATASET_DIR}" ]]; then
-  PY_ARGS+=(--dataset-root "${REMOTE_DATASET_ROOT}" --skip-quantile-augment)
+  PY_ARGS+=(--dataset-root "${REMOTE_DATASET_ROOT}")
+fi
+if [[ "${SKIP_QUANTILE_AUGMENT}" == "true" ]]; then
+  PY_ARGS+=(--skip-quantile-augment)
+fi
+if [[ "${RESUME}" == "true" ]]; then
+  PY_ARGS+=(--resume)
 fi
 if [[ -n "${PUSH_TO_HUB_REPO}" ]]; then
   PY_ARGS+=(--push-to-hub-repo "${PUSH_TO_HUB_REPO}")

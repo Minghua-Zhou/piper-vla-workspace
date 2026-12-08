@@ -143,6 +143,17 @@ def main() -> None:
             "Switch to A100 80G / H100 or drop --full-finetune to use PEFT LoRA."
         )
 
+    # 0. Persist HF_TOKEN into Colab HF cache if provided (required for private dataset/model repos)
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token and not args.dry_run:
+        try:
+            from huggingface_hub import login  # type: ignore
+
+            login(token=hf_token, add_to_git_credential=False)
+            print("[HF] Authenticated with HF_TOKEN for private Hub access.", flush=True)
+        except Exception as exc:
+            print(f"[Warn] huggingface_hub.login skipped ({exc}); relying on HF_TOKEN env var.", flush=True)
+
     # 1. Persistent output directory (prefer mounted Google Drive if available)
     out_base = args.output_base_dir
     if not args.dry_run and not out_base.parent.exists():
