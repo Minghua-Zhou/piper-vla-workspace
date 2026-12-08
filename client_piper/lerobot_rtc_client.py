@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import pickle
 import time
@@ -200,14 +202,40 @@ class LeRobotAsyncPolicyClient(PolicyClient):
 
 
 class HTTPPolicyClient(PolicyClient):
-    """Zero-dependency HTTP JSON client for Mac local / MuJoCo dual-process RTC pipeline testing."""
+    """Zero-dependency HTTP JSON + JPEG client talking to Card 1 `pi05_rtc_server.py` (or local mock server)."""
 
-    def __init__(self, cfg: WorkspaceConfig) -> None:
+    def __init__(
+        self,
+        cfg: WorkspaceConfig,
+        rtc_enabled: bool = True,
+        jpeg_quality: int = 92,
+    ) -> None:
         self.cfg = cfg
-        self.url = f"http://{cfg.vla_endpoint.host}:{cfg.vla_endpoint.port}/infer"
+        self.base_url = f"http://{cfg.vla_endpoint.host}:{cfg.vla_endpoint.port}"
+        self.url = f"{self.base_url}/infer"
         self.timeout_s = cfg.vla_endpoint.timeout_s
+        self.rtc_enabled = bool(rtc_enabled)
+        self.jpeg_quality = int(jpeg_quality)
         # Bypass macOS/Linux system HTTP proxies (e.g. Clash/Surge) for local/SSH-tunnel endpoints!
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def health_check(self, timeout_s: float = 3.0) -> Dict[str, Any]:
+        req = urllib.request.Request(f"{self.base_url}/health", method="GET")
+        with self._opener.open(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def reset(self) -> None:
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/reset",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self._opener.open(req, timeout=min(2.0, self.timeout_s)):
+                pass
+        except Exception:
+            pass
 
     def infer(
         self,
@@ -216,16 +244,23 @@ class HTTPPolicyClient(PolicyClient):
         prompt: str,
         prev_chunk_tail: Optional[Sequence[Sequence[float]]] = None,
         delay_steps: int = 0,
+        steps_consumed: int = 0,
     ) -> List[List[float]]:
         payload: Dict[str, Any] = {
-            "state": [float(x) for x in state_7d],
+            "state": [float(x) for x in state_7d[:7]],
             "prompt": prompt,
             "cameras": {
-                self.cfg.exterior_camera.openpi_key: _summarize_frame(frame.exterior_rgb),
-                self.cfg.wrist_camera.openpi_key: _summarize_frame(frame.wrist_rgb),
+                self.cfg.exterior_camera.openpi_key: _encode_frame_payload(
+                    frame.exterior_rgb, jpeg_quality=self.jpeg_quality
+                ),
+                self.cfg.wrist_camera.openpi_key: _encode_frame_payload(
+                    frame.wrist_rgb, jpeg_quality=self.jpeg_quality
+                ),
             },
             "rtc": {
+                "enabled": bool(self.rtc_enabled),
                 "delay_steps": int(delay_steps),
+                "steps_consumed": int(steps_consumed),
                 "has_prev_chunk": prev_chunk_tail is not None,
                 "prev_chunk_tail": (
                     [[float(v) for v in step] for step in prev_chunk_tail]
@@ -243,14 +278,29 @@ class HTTPPolicyClient(PolicyClient):
         )
         with self._opener.open(req, timeout=self.timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        if data.get("ok") is False:
+            raise RuntimeError(f"Card 1 VLA server error: {data.get('error', data)}")
         actions = data["actions"]
         return [[float(v) for v in row[:7]] for row in actions]
 
 
-def _summarize_frame(img: Any) -> Dict[str, Any]:
-    """Serialize lightweight metadata or shape for local pipeline verification."""
-    if hasattr(img, "shape"):
-        return {"shape": list(img.shape), "dtype": str(getattr(img, "dtype", "uint8"))}
+def _encode_frame_payload(img: Any, jpeg_quality: int = 92) -> Dict[str, Any]:
+    """Encode a real HxWx3 uint8 NumPy RGB array as base64 JPEG (fallback to metadata for mock frames)."""
+    if hasattr(img, "shape") and len(getattr(img, "shape", ())) == 3:
+        meta: Dict[str, Any] = {
+            "shape": list(img.shape),
+            "dtype": str(getattr(img, "dtype", "uint8")),
+        }
+        try:
+            from PIL import Image  # type: ignore
+
+            buf = io.BytesIO()
+            Image.fromarray(img).save(buf, format="JPEG", quality=jpeg_quality)
+            meta["image_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+            meta["format"] = "jpeg"
+        except Exception:
+            pass
+        return meta
     if isinstance(img, dict):
         return img
     return {"type": type(img).__name__}

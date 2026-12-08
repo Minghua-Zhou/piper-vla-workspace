@@ -1,53 +1,67 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 【租用 GPU 卡 1】启动 Hugging Face LeRobot 官方原生 PyTorch π₀.₅ 远程推理服务 (port 8000)
-# 兼容 LeRobot v0.7+ (`lerobot[remote]` / `lerobot-policy-server`) 与 v0.4-0.6 (`lerobot.async_inference`)。
+# 【租用 GPU 卡 1】启动 LeRobot 原生 PyTorch π₀.₅ + PEFT LoRA + 官方 RTC 推理服务 (port 8000)
 #
-# 同时服务于：
-#   - 项目 A：Linux 控臂宿主机 (`client_piper/run_inference.py --ros2 --policy-path <ckpt>`)
-#   - 项目 B：RPent / Harness VLA 的冻结局部抓取原语 (`pi0_pick`)
+# 默认模式 (`SERVER_MODE=http_rtc`, 强烈推荐):
+#   直接加载官方 `lerobot` `PI05Policy` + PEFT LoRA + `make_pre_post_processors` + 官方 `RTCConfig`
+#   通过 `server_deploy/pi05_rtc_server.py` 对外提供 `/health`、`/infer`、`/reset`，
+#   让 Linux 控臂机零 PyTorch / LeRobot / gRPC 依赖冲突，一次跑通 Sync vs RTC 真机消融！
 #
-# 注意：官方 `lerobot-policy-server` 是无状态 gRPC 服务，具体模型路径 (`lerobot/pi05_base`
-# 或微调后的本地/HF 权重路径) 由客户端连接时通过 `RemotePolicyConfig` 动态下发加载。
+# 可选模式 (`SERVER_MODE=lerobot_grpc`):
+#   启动上游 `lerobot-policy-server` gRPC 服务。
 #
-# 用法示例：
-#   HOST=0.0.0.0 PORT=8000 FPS=15 CUDA_DEVICE=0 bash server_deploy/start_vla_server.sh
+# 用法示例（在租卡 1 上运行）：
+#   HF_TOKEN="hf_你的Token" \
+#   POLICY_PATH="goldfish333/piper_pi05_lora_v1" \
+#   PORT=8000 RTC_ENABLED=true \
+#   bash server_deploy/start_vla_server.sh
 # ==============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 CUDA_DEVICE="${CUDA_DEVICE:-0}"
 FPS="${FPS:-15}"
+POLICY_PATH="${POLICY_PATH:-goldfish333/piper_pi05_lora_v1}"
+RTC_ENABLED="${RTC_ENABLED:-true}"
+EXECUTION_HORIZON="${EXECUTION_HORIZON:-15}"
+SERVER_MODE="${SERVER_MODE:-http_rtc}"
 
 echo "============================================================"
-echo "[GPU Card 1] 启动官方 LeRobot Policy Server (PyTorch pi05 + RTC)"
+echo "[GPU Card 1] 启动 LeRobot PyTorch π₀.₅ + PEFT LoRA 推理服务"
+echo "  Mode:        ${SERVER_MODE}"
+echo "  Policy:      ${POLICY_PATH}"
 echo "  GPU:         CUDA_VISIBLE_DEVICES=${CUDA_DEVICE}"
-echo "  Control FPS: ${FPS} Hz (严格对齐真实 LeRobot v3.0 采集帧率)"
-echo "  gRPC Listen: ${HOST}:${PORT}"
+echo "  RTC Enabled: ${RTC_ENABLED} (execution_horizon=${EXECUTION_HORIZON})"
+echo "  Listen:      ${HOST}:${PORT} (15 Hz contract)"
 echo "============================================================"
 
-if command -v lerobot-policy-server >/dev/null 2>&1; then
+if [[ "${SERVER_MODE}" == "http_rtc" ]]; then
+  if ! python3 -c "import torch, lerobot, PIL" >/dev/null 2>&1; then
+    echo "[Error] 未检测到 lerobot / torch / Pillow。请先在租卡 1 上安装："
+    echo '  git clone --depth 1 https://github.com/huggingface/lerobot.git ~/lerobot'
+    echo '  cd ~/lerobot && pip install -e ".[pi]" peft Pillow "av>=14.2.0,<17.0.0"'
+    exit 1
+  fi
+  RTC_FLAG="--rtc-enabled"
+  if [[ "${RTC_ENABLED}" != "true" ]]; then
+    RTC_FLAG="--no-rtc"
+  fi
+  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
+  python3 -u "${SCRIPT_DIR}/pi05_rtc_server.py" \
+    --policy-path "${POLICY_PATH}" \
+    --host "${HOST}" \
+    --port "${PORT}" \
+    "${RTC_FLAG}" \
+    --execution-horizon "${EXECUTION_HORIZON}"
+elif command -v lerobot-policy-server >/dev/null 2>&1; then
   CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
   lerobot-policy-server \
     --host="${HOST}" \
     --port="${PORT}" \
     --fps="${FPS}"
-elif python3 -c "import lerobot.remote.policy_server" >/dev/null 2>&1; then
-  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
-  python3 -m lerobot.remote.policy_server \
-    --host="${HOST}" \
-    --port="${PORT}" \
-    --fps="${FPS}"
-elif python3 -c "import lerobot.async_inference.policy_server" >/dev/null 2>&1; then
-  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
-  python3 -m lerobot.async_inference.policy_server \
-    --host="${HOST}" \
-    --port="${PORT}" \
-    --fps="${FPS}"
 else
-  echo "[Error] 未检测到官方 LeRobot 远程推理模块。请先在租卡 1 上安装："
-  echo '  git clone --depth 1 https://github.com/huggingface/lerobot.git ~/lerobot'
-  echo '  cd ~/lerobot && pip install -e ".[pi,remote]" peft grpcio "av>=14.2.0,<17.0.0"'
+  echo "[Error] 未检测到 lerobot-policy-server。请检查安装或改用默认 SERVER_MODE=http_rtc。"
   exit 1
 fi

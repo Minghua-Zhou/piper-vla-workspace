@@ -188,13 +188,16 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
             tf = _cam_world_tf()
             cube_xyz = data.body("blue_cube").xpos.copy()
             tray_xyz = data.body("container").xpos.copy()
+            pcase_xyz = data.body("red_pencil_case").xpos.copy()
             cu, cv, cz = backend.project_world_point_to_wrist_cam(cube_xyz)
             tu, tv, tz = backend.project_world_point_to_wrist_cam(tray_xyz)
+            pu, pv, pz = backend.project_world_point_to_wrist_cam(pcase_xyz)
             return {
                 "ok": True,
                 "ee_pose": list(tf.translation) + list(tf.quat_xyzw),
                 "gripper_m": backend.read_state().gripper_m,
                 "sim_ground_truth": {
+                    "red pencil case": {"u": pu, "v": pv, "depth_m": max(0.05, pz)},
                     "blue cube": {"u": cu, "v": cv, "depth_m": max(0.05, cz)},
                     "container": {"u": tu, "v": tv, "depth_m": max(0.05, tz)},
                 },
@@ -236,35 +239,43 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
         proj_err_mm = float(np.linalg.norm(np.array(bp_res["xyz_base"]) - gt_cube)) * 1000.0
         assert proj_err_mm < 1.0, f"3D back-projection error too large: {proj_err_mm:.2f} mm"
 
-        # Save verified recipe (Exploration)
-        task_name = "put the blue cube into the container"
+        # Save verified multi-step obstacle-clearing + pick-and-place recipe (Exploration)
+        task_name = "clear red pencil case and put the blue cube into the container"
         steps = [
-            RecipeStep(1, "segment", {"prompt": "blue cube"}, bind_as="cube_2d"),
-            RecipeStep(2, "back_project", {"u": "$cube_2d.u", "v": "$cube_2d.v", "depth_m": "$cube_2d.depth_m"}, bind_as="cube_3d"),
-            RecipeStep(3, "stage_above", {"xyz": "$cube_3d.xyz_base", "height_offset_m": 0.14}),
-            RecipeStep(4, "pi0_pick", {"prompt": "pick up the blue cube"}),
-            RecipeStep(5, "segment", {"prompt": "container"}, bind_as="tray_2d"),
-            RecipeStep(6, "back_project", {"u": "$tray_2d.u", "v": "$tray_2d.v", "depth_m": "$tray_2d.depth_m"}, bind_as="tray_3d"),
-            RecipeStep(7, "move_to", {"xyz": "$tray_3d.xyz_base", "z_offset_m": 0.14}),
-            RecipeStep(8, "release", {"open_width_m": 0.068}),
-            RecipeStep(9, "finish", {"summary": "done"}),
+            RecipeStep(1, "segment", {"prompt": "red pencil case"}, bind_as="obs_2d"),
+            RecipeStep(2, "back_project", {"u": "$obs_2d.u", "v": "$obs_2d.v", "depth_m": "$obs_2d.depth_m"}, bind_as="obs_3d"),
+            RecipeStep(3, "push_aside", {"xyz": "$obs_3d.xyz_base", "direction_xy": [0.0, 1.0], "distance_m": 0.11}),
+            RecipeStep(4, "segment", {"prompt": "blue cube"}, bind_as="cube_2d"),
+            RecipeStep(5, "back_project", {"u": "$cube_2d.u", "v": "$cube_2d.v", "depth_m": "$cube_2d.depth_m"}, bind_as="cube_3d"),
+            RecipeStep(6, "stage_above", {"xyz": "$cube_3d.xyz_base", "height_offset_m": 0.14}),
+            RecipeStep(7, "pi0_pick", {"prompt": "put the blue cube into the brown container"}),
+            RecipeStep(8, "segment", {"prompt": "container"}, bind_as="tray_2d"),
+            RecipeStep(9, "back_project", {"u": "$tray_2d.u", "v": "$tray_2d.v", "depth_m": "$tray_2d.depth_m"}, bind_as="tray_3d"),
+            RecipeStep(10, "move_to", {"xyz": "$tray_3d.xyz_base", "z_offset_m": 0.14}),
+            RecipeStep(11, "release", {"open_width_m": 0.068}),
+            RecipeStep(12, "finish", {"summary": "obstacle cleared and cube placed in container"}),
         ]
         toolkit.memory.save_verified_recipe(
             task_name=task_name,
             steps=steps,
-            task_card_md="# MuJoCo Verified Task Card\nBlue cube -> container.",
-            anchor_targets=["blue cube", "container"],
+            task_card_md="# MuJoCo Verified Task Card\nClear blocking red pencil case -> Blue cube -> container.",
+            anchor_targets=["red pencil case", "blue cube", "container"],
         )
 
-        # Physically relocate blue_cube to a brand-new Spatial OOD position in MuJoCo!
+        # Physically relocate both blue_cube and red_pencil_case to brand-new Spatial OOD positions in MuJoCo!
         data.joint("blue_cube_joint").qpos[:3] = [0.22, 0.14, 0.015]
+        data.joint("red_pencil_case_joint").qpos[:3] = [0.25, 0.02, 0.018]
         mujoco.mj_forward(model, data)
+        pcase_before = data.body("red_pencil_case").xpos[:2].copy()
         backend.smooth_move_to(inspect_pose, gripper_m=0.068, realtime_sleep=False)
 
         # Run Flash Mode (0 LLM calls!) on the shuffled physical MuJoCo scene
         report = toolkit.memory.execute_flash_mode(task_name, toolkit.execute_tool)
         assert report.success, f"MuJoCo Flash Mode failed: {report.log}"
         assert report.llm_calls == 0
+        pcase_after = data.body("red_pencil_case").xpos[:2].copy()
+        pcase_disp_mm = float(np.linalg.norm(pcase_after - pcase_before)) * 1000.0
+        assert pcase_disp_mm > 10.0, f"push_aside failed to physically move obstacle (disp={pcase_disp_mm:.1f}mm)"
 
         # Capture visual frame after Staging/Transport in MuJoCo + save full Flash Mode rollout MP4
         snap = cameras.capture()
@@ -286,6 +297,7 @@ def run_real_mujoco_project_b_check(memory_dir: Path) -> None:
 
         print(
             f"[MuJoCo Project B PASS] 3D_backproj_err={proj_err_mm:.4f}mm | "
+            f"push_aside_disp={pcase_disp_mm:.1f}mm | "
             f"flash_steps={report.steps_executed} | llm_calls={report.llm_calls} | "
             f"rebound_cube={[round(x, 3) for x in report.rebound_anchors['cube_3d']]} | "
             f"peak_qvel={backend.peak_joint_speed_rad_s:.3f} rad/s | "

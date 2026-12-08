@@ -55,6 +55,7 @@ class AsyncPiperController:
         self._stop_event = threading.Event()
         self._tick_lock = threading.Lock()
         self._current_tick = 0
+        self._last_ingest_tick = 0
         self._last_cmd_7d = list(cfg.robot.ready_pose_rad) + [cfg.robot.gripper_max_m]
         self._worker_threads: list[threading.Thread] = []
 
@@ -78,12 +79,14 @@ class AsyncPiperController:
         try:
             t0 = time.monotonic()
             if isinstance(self.policy, HTTPPolicyClient):
+                steps_consumed = max(0, capture_tick - self._last_ingest_tick)
                 chunk = self.policy.infer(
                     frame=frame,  # type: ignore[arg-type]
                     state_7d=state_7d,
                     prompt=self.prompt,
                     prev_chunk_tail=prev_tail,
                     delay_steps=est_delay_steps,
+                    steps_consumed=steps_consumed,
                 )
             else:
                 chunk = self.policy.infer(
@@ -92,7 +95,7 @@ class AsyncPiperController:
                     prompt=self.prompt,
                 )
             latency_ms = (time.monotonic() - t0) * 1000.0
-            self.buffer.ingest_chunk(
+            ingested = self.buffer.ingest_chunk(
                 chunk=chunk,
                 capture_tick=capture_tick,
                 current_tick=self._get_tick(),
@@ -100,6 +103,8 @@ class AsyncPiperController:
                 generation=generation,
                 last_commanded=self._last_cmd_7d,
             )
+            if ingested:
+                self._last_ingest_tick = capture_tick
         except Exception as exc:
             self.buffer.abort_request(generation)
             print(f"[AsyncWorker] Remote inference error: {exc}", file=sys.stderr)
@@ -109,6 +114,8 @@ class AsyncPiperController:
         self.buffer.clear()
         if isinstance(self.policy, MockPolicyClient):
             self.policy.reset_phase()
+        elif hasattr(self.policy, "reset"):
+            self.policy.reset()
 
         # 1. Open gripper to avoid dragging partial objects and lift smoothly upward
         self.backend.smooth_move_to(
@@ -129,7 +136,130 @@ class AsyncPiperController:
         ]
         self.recovery.reset_for_new_attempt()
 
-    def run(self, duration_s: float = 30.0) -> RunSummary:
+    def run_burst(
+        self,
+        max_seconds: float = 4.0,
+        stop_on_grasp_hold_frames: int = 5,
+    ) -> RunSummary:
+        """Execute a bounded closed-loop 15 Hz RTC burst on ALREADY-CONNECTED backend/cameras (for Project B `pi0_pick`).
+
+        Does NOT move to ready_pose and does NOT park/disconnect the shared backend on exit!
+        """
+        dt = 1.0 / self.cfg.robot.control_hz
+        max_ticks = max(1, int(round(max_seconds * self.cfg.robot.control_hz)))
+        stopped_reason = "burst_timeout"
+        recoveries_triggered = 0
+        hold_frames = 0
+
+        self.buffer.clear()
+        if hasattr(self.policy, "reset"):
+            self.policy.reset()
+        cur_init = self.backend.read_state()
+        self._last_cmd_7d = cur_init.as_7d_vector()
+        self._last_ingest_tick = 0
+
+        # Synchronously prime the first action chunk so burst executes from tick 1 with zero empty-buffer lag
+        init_gen = self.buffer.try_begin_request()
+        if init_gen is not None:
+            init_frame = self.cameras.capture()
+            self._dispatch_async_inference(
+                capture_tick=0,
+                generation=init_gen,
+                frame=init_frame,
+                state_7d=cur_init.as_7d_vector(),
+                prev_tail=None,
+                est_delay_steps=0,
+            )
+
+        for tick in range(1, max_ticks + 1):
+            if self._stop_event.is_set():
+                stopped_reason = "signal_stop"
+                break
+
+            loop_t0 = time.monotonic()
+            with self._tick_lock:
+                self._current_tick = tick
+
+            gen = self.buffer.try_begin_request()
+            if gen is not None:
+                frame = self.cameras.capture()
+                state_7d = self.backend.read_state().as_7d_vector()
+                prev_tail = self.buffer.snapshot_tail()
+                tel = self.buffer.telemetry()
+                est_delay_steps = (
+                    max(1, int(round((tel.avg_latency_ms / 1000.0) * self.cfg.robot.control_hz)))
+                    if tel.avg_latency_ms > 0
+                    else 2
+                )
+                th = threading.Thread(
+                    target=self._dispatch_async_inference,
+                    args=(tick, gen, frame, state_7d, prev_tail, est_delay_steps),
+                    daemon=True,
+                )
+                th.start()
+                self._worker_threads.append(th)
+
+            action_7d, from_buf, stall_s = self.buffer.pop_next(
+                fallback_action=self._last_cmd_7d
+            )
+            if not from_buf and stall_s > self.cfg.safety.max_network_stall_s:
+                stopped_reason = f"network_stall_timeout ({stall_s:.2f}s)"
+                break
+
+            if self.cfg.async_chunking.action_mode == "delta_joint" and from_buf:
+                cur_state = self.backend.read_state()
+                target_joints = [c + d for c, d in zip(cur_state.joints_rad, action_7d[:6])]
+                target_gripper = action_7d[6]
+            else:
+                target_joints = action_7d[:6]
+                target_gripper = action_7d[6]
+
+            guard_res = self.backend.send_command(
+                desired_joints_rad=target_joints,
+                desired_gripper_m=target_gripper,
+                dt=dt,
+            )
+            self._last_cmd_7d = list(guard_res.joints_rad) + [guard_res.gripper_m]
+
+            cur_state = self.backend.read_state()
+            decision = self.recovery.update(
+                cmd_gripper_m=guard_res.gripper_m,
+                actual_gripper_m=cur_state.gripper_m,
+                current_joints_rad=cur_state.joints_rad,
+            )
+            if stop_on_grasp_hold_frames > 0 and decision.state == GraspState.HOLDING:
+                hold_frames += 1
+                if hold_frames >= stop_on_grasp_hold_frames:
+                    stopped_reason = "grasp_holding"
+                    break
+            else:
+                hold_frames = 0
+
+            if decision.trigger_recovery:
+                stopped_reason = f"empty_grasp: {decision.reason}"
+                break
+
+            if self.realtime_sleep:
+                rem = dt - (time.monotonic() - loop_t0)
+                if rem > 0:
+                    time.sleep(rem)
+
+        for th in self._worker_threads:
+            th.join(timeout=0.3)
+        self._worker_threads.clear()
+
+        tel = self.buffer.telemetry()
+        return RunSummary(
+            total_ticks=self._get_tick(),
+            chunks_ingested=tel.total_chunks_ingested,
+            avg_latency_ms=tel.avg_latency_ms,
+            recoveries_triggered=recoveries_triggered,
+            stall_ticks=tel.total_stall_ticks,
+            peak_joint_speed_rad_s=float(getattr(self.backend, "peak_joint_speed_rad_s", 0.0)),
+            stopped_reason=stopped_reason,
+        )
+
+    def run(self, duration_s: float = 30.0, move_to_ready: bool = True) -> RunSummary:
         dt = 1.0 / self.cfg.robot.control_hz
         max_ticks = max(1, int(duration_s * self.cfg.robot.control_hz))
         stopped_reason = "completed"
@@ -139,18 +269,23 @@ class AsyncPiperController:
         self.cameras.start()
 
         try:
-            print(
-                f"[Controller] Smoothly moving to ready_pose at <= {self.cfg.safety.homing_speed_rad_s:.2f} rad/s..."
-            )
-            self.backend.smooth_move_to(
-                self.cfg.robot.ready_pose_rad,
-                gripper_m=self.cfg.robot.gripper_max_m,
-                speed_rad_s=self.cfg.safety.homing_speed_rad_s,
-                realtime_sleep=self.realtime_sleep,
-            )
-            self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [
-                self.cfg.robot.gripper_max_m
-            ]
+            if move_to_ready:
+                print(
+                    f"[Controller] Smoothly moving to ready_pose at <= {self.cfg.safety.homing_speed_rad_s:.2f} rad/s..."
+                )
+                self.backend.smooth_move_to(
+                    self.cfg.robot.ready_pose_rad,
+                    gripper_m=self.cfg.robot.gripper_max_m,
+                    speed_rad_s=self.cfg.safety.homing_speed_rad_s,
+                    realtime_sleep=self.realtime_sleep,
+                )
+                self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [
+                    self.cfg.robot.gripper_max_m
+                ]
+            else:
+                self._last_cmd_7d = self.backend.read_state().as_7d_vector()
+            if hasattr(self.policy, "reset"):
+                self.policy.reset()
 
             for tick in range(1, max_ticks + 1):
                 if self._stop_event.is_set():
@@ -253,11 +388,7 @@ class AsyncPiperController:
             )
 
         tel = self.buffer.telemetry()
-        peak_speed = (
-            self.backend.peak_joint_speed_rad_s
-            if isinstance(self.backend, MockPiperBackend)
-            else 0.0
-        )
+        peak_speed = float(getattr(self.backend, "peak_joint_speed_rad_s", 0.0))
         return RunSummary(
             total_ticks=self._get_tick(),
             chunks_ingested=tel.total_chunks_ingested,
@@ -286,7 +417,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--http-policy",
         action="store_true",
-        help="Use HTTP JSON-RPC policy client (for Mac local / MuJoCo verification)",
+        help="Use HTTP JSON+JPEG policy client talking to Card 1 `pi05_rtc_server.py` (default for --ros2/--real)",
+    )
+    parser.add_argument(
+        "--grpc-policy",
+        action="store_true",
+        help="Use upstream LeRobot gRPC client (`lerobot-policy-server`) instead of HTTP RTC server",
+    )
+    parser.add_argument(
+        "--no-rtc",
+        action="store_true",
+        help="Disable RTC prefix guidance & latency skipping (for Project A Sync vs RTC A/B ablation)",
+    )
+    parser.add_argument(
+        "--skip-ready-move",
+        action="store_true",
+        help="Start policy rollout from current arm pose without first moving to ready_pose_rad",
     )
     parser.add_argument(
         "--direct-cameras",
@@ -314,6 +460,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = load_workspace_config(args.config)
+    rtc_enabled = not args.no_rtc
+    if args.no_rtc:
+        cfg.async_chunking.compensate_latency = False
+        cfg.async_chunking.blend_steps = 0
 
     if args.mock:
         backend: PiperBackend = MockPiperBackend(
@@ -324,7 +474,7 @@ def main() -> None:
         )
         cameras: CameraRig = MockCameraRig(cfg.exterior_camera, cfg.wrist_camera)
         policy: PolicyClient = (
-            HTTPPolicyClient(cfg)
+            HTTPPolicyClient(cfg, rtc_enabled=rtc_enabled)
             if args.http_policy
             else MockPolicyClient(cfg, mean_latency_ms=args.mock_latency_ms)
         )
@@ -336,17 +486,17 @@ def main() -> None:
             else ROS2DualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
         )
         policy = (
-            HTTPPolicyClient(cfg)
-            if args.http_policy
-            else LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path)
+            LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path, rtc_enabled=rtc_enabled)
+            if args.grpc_policy
+            else HTTPPolicyClient(cfg, rtc_enabled=rtc_enabled)
         )
     else:
         backend = PyAgxArmBackend(cfg.robot, cfg.safety, max_speed_rad_s=args.max_speed)
         cameras = RealDualCameraRig(cfg.exterior_camera, cfg.wrist_camera)
         policy = (
-            HTTPPolicyClient(cfg)
-            if args.http_policy
-            else LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path)
+            LeRobotAsyncPolicyClient(cfg, pretrained_name_or_path=args.policy_path, rtc_enabled=rtc_enabled)
+            if args.grpc_policy
+            else HTTPPolicyClient(cfg, rtc_enabled=rtc_enabled)
         )
 
     controller = AsyncPiperController(
@@ -364,7 +514,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    summary = controller.run(duration_s=args.duration)
+    summary = controller.run(duration_s=args.duration, move_to_ready=not args.skip_ready_move)
     print(
         f"[Done] reason={summary.stopped_reason} | ticks={summary.total_ticks} | "
         f"chunks={summary.chunks_ingested} | avg_lat={summary.avg_latency_ms:.1f}ms | "

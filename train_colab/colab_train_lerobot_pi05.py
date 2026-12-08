@@ -163,6 +163,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--export-archive", type=Path, default=Path("/content/workspace/piper_pi05_final.tar.gz"))
     p.add_argument("--push-to-hub-repo", type=str, default="", help="Optional private HF repo to push trained model")
     p.add_argument("--resume", action="store_true", help="Resume from existing checkpoint in output_dir")
+    p.add_argument(
+        "--auto-unassign",
+        action="store_true",
+        default=True,
+        help="Automatically call google.colab.runtime.unassign() inside Colab after final HF push succeeds",
+    )
+    p.add_argument("--no-auto-unassign", dest="auto_unassign", action="store_false")
     p.add_argument("--dry-run", action="store_true", help="Print exact commands without executing")
     return p.parse_args()
 
@@ -325,6 +332,19 @@ def main() -> None:
     # 5. Export final checkpoint tarball for Mac download
     archive_checkpoint(output_dir, args.export_archive, dry_run=args.dry_run)
     print("[ColabTrain] LeRobot native PyTorch pi05 fine-tuning pipeline completed!", flush=True)
+
+    # 6. Zero-waste self-shutdown inside Colab after final HF push is guaranteed complete
+    if not args.dry_run and args.auto_unassign and args.push_to_hub_repo:
+        try:
+            from google.colab import runtime as colab_runtime  # type: ignore
+
+            print("[ColabTrain] Final checkpoint pushed to HF -> calling colab.runtime.unassign() in 10s...", flush=True)
+            time.sleep(10.0)
+            colab_runtime.unassign()
+        except ImportError:
+            pass
+        except Exception as exc:
+            print(f"[ColabTrain][Warn] Self-unassign skipped ({exc}); host launcher will run `colab stop`.", flush=True)
 
 
 if __name__ == "__main__":

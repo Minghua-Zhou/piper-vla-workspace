@@ -1,48 +1,48 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 【租用 GPU 卡 2】项目 B (RPent / Harness VLA) 专用 SAM 3 视觉定位服务端 (端口 8001)
+# 【租用 GPU 卡 2】项目 B (RPent / Harness VLA) 专用 Meta SAM 3 视觉定位服务 (端口 8001)
 # 与 GPU 卡 1 上的 LeRobot π₀.₅ 彻底分卡隔离，避免双大模型同卡 OOM 与显存争抢。
 #
-# 官方 RLinf/RPent 仓库结构：components/models/sam3/server.py
+# 模型下载（对齐 RLinf/RPent 官方指南）：
+#   pip install -U modelscope
+#   modelscope download --model facebook/sam3 sam3.pt --local_dir ./checkpoints/sam3
 #
 # 用法（在租用显卡 2 上运行）：
-#   RPENT_DIR=$HOME/RPent PORT=8001 CUDA_DEVICE=0 bash server_deploy/start_sam3_server.sh
+#   SAM3_CHECKPOINT_PATH="$PWD/checkpoints/sam3/sam3.pt" \
+#   PORT=8001 CUDA_DEVICE=0 \
+#   bash server_deploy/start_sam3_server.sh
 # ==============================================================================
 set -euo pipefail
 
-RPENT_DIR="${RPENT_DIR:-$HOME/RPent}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${PORT:-8001}"
 HOST="${HOST:-0.0.0.0}"
 CUDA_DEVICE="${CUDA_DEVICE:-0}"
+SAM3_CHECKPOINT_PATH="${SAM3_CHECKPOINT_PATH:-}"
+SCORE_THRESHOLD="${SCORE_THRESHOLD:-0.25}"
 
-if [[ ! -d "${RPENT_DIR}" ]]; then
-  echo "[Error] 未找到 RPent 仓库: ${RPENT_DIR}"
-  echo "请先在租用显卡 2 上克隆并安装 RPent："
-  echo "  git clone https://github.com/RLinf/RPent.git ${RPENT_DIR}"
-  echo "  cd ${RPENT_DIR} && ./rpent-install.sh"
+echo "============================================================"
+echo "[GPU Card 2] 启动 Meta SAM 3 Grounding Service (--sam3-endpoint)"
+echo "  GPU:        CUDA_VISIBLE_DEVICES=${CUDA_DEVICE}"
+echo "  Checkpoint: ${SAM3_CHECKPOINT_PATH:-<HF default facebook/sam3>}"
+echo "  Endpoint:   http://${HOST}:${PORT}"
+echo "============================================================"
+
+if ! python3 -c "import torch, sam3, PIL" >/dev/null 2>&1; then
+  echo "[Error] 未检测到 sam3 / torch / Pillow。请先在租卡 2 上安装 Meta SAM 3："
+  echo "  pip install git+https://github.com/facebookresearch/sam3.git Pillow"
+  echo "  pip install -U modelscope && modelscope download --model facebook/sam3 sam3.pt --local_dir ./checkpoints/sam3"
   exit 1
 fi
 
-echo "============================================================"
-echo "[GPU Card 2] 启动 RLinf/RPent SAM 3 Grounding Service (--sam3-endpoint)"
-echo "  GPU:       CUDA_VISIBLE_DEVICES=${CUDA_DEVICE}"
-echo "  RPent Dir: ${RPENT_DIR}"
-echo "  Endpoint:  http://${HOST}:${PORT}"
-echo "============================================================"
-
-cd "${RPENT_DIR}"
-RUN_PY=(python3)
-if command -v uv >/dev/null 2>&1 && [[ -f "pyproject.toml" ]]; then
-  RUN_PY=(uv run python)
+ARGS=(
+  --host "${HOST}"
+  --port "${PORT}"
+  --score-threshold "${SCORE_THRESHOLD}"
+)
+if [[ -n "${SAM3_CHECKPOINT_PATH}" ]]; then
+  ARGS+=(--checkpoint "${SAM3_CHECKPOINT_PATH}")
 fi
 
-if [[ -f "components/models/sam3/server.py" ]]; then
-  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" "${RUN_PY[@]}" components/models/sam3/server.py --host "${HOST}" --port "${PORT}"
-elif [[ -f "services/sam3_server.py" ]]; then
-  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" "${RUN_PY[@]}" services/sam3_server.py --host "${HOST}" --port "${PORT}"
-elif [[ -f "rpent/services/sam3_server.py" ]]; then
-  CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" "${RUN_PY[@]}" -m rpent.services.sam3_server --host "${HOST}" --port "${PORT}"
-else
-  echo "[Error] 未在 ${RPENT_DIR} 下找到 SAM 3 服务脚本，请检查：find ${RPENT_DIR} -name '*sam3*'"
-  exit 1
-fi
+CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
+python3 -u "${SCRIPT_DIR}/sam3_grounding_server.py" "${ARGS[@]}"

@@ -47,7 +47,35 @@ class LocalCard1VLAServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    out = json.dumps(
+                        {
+                            "ok": True,
+                            "service": "local_mock_vla_card1",
+                            "policy_path": "mock/pi05_lora",
+                            "rtc_supported": True,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
             def do_POST(self) -> None:
+                if self.path == "/reset":
+                    parent.reset_phase()
+                    out = json.dumps({"ok": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
                 if self.path != "/infer":
                     self.send_response(404)
                     self.end_headers()
@@ -160,6 +188,20 @@ class LocalCard2SAM3Server:
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    out = json.dumps(
+                        {"ok": True, "service": "local_mock_sam3_card2"}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(404)
+                self.end_headers()
 
             def do_POST(self) -> None:
                 if self.path != "/segment":

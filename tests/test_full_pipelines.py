@@ -243,17 +243,22 @@ class TestPiperFullPipelines(unittest.TestCase):
         self.assertIn("augment_dataset_quantile_stats.py", proc.stdout)
 
     def test_08_ros2_cameras_and_backend_message_contract(self) -> None:
-        # 1. Verify ROS 2 topics loaded from piper_hardware.yaml (matching real Linux [piper.global.c960] & [piper.wrist])
+        # 1. Verify ROS 2 topics loaded from piper_hardware.yaml (matching real Linux session.json!)
         self.assertEqual(self.cfg.exterior_camera.ros2_rgb_topic, "/piper/global/image_raw")
-        self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/piper/wrist/color/image_rect_raw")
+        self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/piper/wrist/color/image_raw")
         self.assertEqual(
             self.cfg.wrist_camera.ros2_depth_topic,
             "/piper/wrist/depth/image_rect_raw",
         )
 
-        # 2. Verify ROS 2 JointState + PoseStamped parsing on ROS2PiperBackend
+        # 2. Verify ROS 2 JointState name-based mapping (even if scrambled!) + PoseStamped parsing
         ros_backend = ROS2PiperBackend(self.cfg.robot, self.cfg.safety)
-        ros_backend._on_joint_state(SimpleNamespace(position=[0.1, 1.2, -0.7, 0.0, 0.3, 0.0, 0.042]))
+        ros_backend._on_joint_state(
+            SimpleNamespace(
+                name=["gripper", "joint6", "joint5", "joint4", "joint3", "joint2", "joint1"],
+                position=[0.042, 0.0, 0.3, 0.0, -0.7, 1.2, 0.1],
+            )
+        )
         ros_backend._on_tcp_pose(
             SimpleNamespace(
                 pose=SimpleNamespace(
@@ -264,10 +269,13 @@ class TestPiperFullPipelines(unittest.TestCase):
         )
         st = ros_backend.read_state()
         self.assertEqual(len(st.as_7d_vector()), 7)
+        self.assertAlmostEqual(st.joints_rad[0], 0.1, places=6)
+        self.assertAlmostEqual(st.joints_rad[1], 1.2, places=6)
+        self.assertAlmostEqual(st.joints_rad[2], -0.7, places=6)
         self.assertAlmostEqual(st.gripper_m, 0.042, places=6)
         self.assertEqual(ros_backend.read_tcp_pose(), [0.31, -0.04, 0.22, 0.0, 0.0, 0.0, 1.0])
 
-        # 3. Verify pure-NumPy ROS 2 Image decoding (bgr8 -> rgb8, 16UC1 mm -> meters) & staleness guard
+        # 3. Verify pure-NumPy ROS 2 Image decoding (bgr8, padded step stride, yuyv, 16UC1 mm -> meters)
         try:
             import numpy as np  # type: ignore
         except ImportError:
@@ -275,11 +283,22 @@ class TestPiperFullPipelines(unittest.TestCase):
         bgr_raw = np.zeros((4, 6, 3), dtype=np.uint8)
         bgr_raw[:, :, 0] = 200  # Blue channel in BGR
         bgr_raw[:, :, 2] = 50   # Red channel in BGR
+        # Test row-padded step stride (step = 24 bytes vs width*3 = 18 bytes)
+        padded_rows = np.zeros((4, 24), dtype=np.uint8)
+        padded_rows[:, :18] = bgr_raw.reshape(4, 18)
         rgb = decode_ros_image_msg(
-            SimpleNamespace(height=4, width=6, encoding="bgr8", data=bgr_raw.tobytes())
+            SimpleNamespace(height=4, width=6, step=24, encoding="bgr8", data=padded_rows.tobytes())
         )
         self.assertEqual(int(rgb[0, 0, 0]), 50)   # R
         self.assertEqual(int(rgb[0, 0, 2]), 200)  # B
+
+        # Test YUYV422 pure-NumPy decode (neutral gray Y=128, U=128, V=128 -> RGB ~128)
+        yuyv_buf = np.full((4, 6 * 2), 128, dtype=np.uint8)
+        rgb_yuyv = decode_ros_image_msg(
+            SimpleNamespace(height=4, width=6, step=12, encoding="yuyv", data=yuyv_buf.tobytes())
+        )
+        self.assertEqual(rgb_yuyv.shape, (4, 6, 3))
+        self.assertTrue(125 <= int(rgb_yuyv[0, 0, 0]) <= 131)
 
         depth_mm = np.full((4, 6), 250, dtype=np.uint16)  # 0.250 m
         depth_m = decode_ros_image_msg(
@@ -448,6 +467,147 @@ class TestPiperFullPipelines(unittest.TestCase):
             self.assertEqual(rep.warnings, [])
             self.assertTrue(rep.has_quantiles)
             self.assertEqual(rep.inferred_action_mode, "absolute_joint")
+
+    def test_12_push_aside_kinematics_handeye_preflight_and_deploy_pack(self) -> None:
+        import tarfile
+        import numpy as np  # type: ignore
+        from client_piper.preflight_check import run_preflight_checks
+        from rpent_piper.robots.piper.handeye_3d import (
+            load_d405_calibration_bundle,
+            load_handeye_extrinsic,
+        )
+        from rpent_piper.robots.piper.kinematics import forward_kinematics, solve_ik_xyz
+        from rpent_piper.robots.piper.ros2_runtime import make_ros2_cartesian_mover
+        from server_deploy.sam3_grounding_server import compute_robust_mask_anchor
+
+        # 1. Verify hand-eye matrix + dict loader & real D405 unaligned RGB->Depth calibration bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "handeye_mat.json"
+            tpath.write_text(
+                json.dumps(
+                    {
+                        "T_ee_cam": [
+                            [1.0, 0.0, 0.0, 0.04],
+                            [0.0, 1.0, 0.0, -0.01],
+                            [0.0, 0.0, 1.0, 0.05],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tf = load_handeye_extrinsic(tpath)
+            self.assertAlmostEqual(tf.translation[0], 0.04, places=6)
+            self.assertAlmostEqual(tf.translation[2], 0.05, places=6)
+
+        real_calib = Path("/Users/goldfish/joycon/202612071513/pi05_quality/depth/calibration/e5b687525d1eb33584b6.json")
+        if real_calib.exists():
+            bundle = load_d405_calibration_bundle(real_calib)
+            self.assertIsNotNone(bundle.depth_intrinsics)
+            self.assertFalse(bundle.depth_aligned_to_rgb)
+            # Confirm optical rotation was NOT overwritten by wrist_depth_frame
+            self.assertAlmostEqual(abs(bundle.t_wrist_link_to_color_optical.quat_xyzw[3]), 0.5, delta=0.02)
+
+        # 2. Verify pure-NumPy 6-DOF PiPER IK & closed-loop ROS 2 Cartesian mover (zero NotImplementedError!)
+        q_sol, ik_err = solve_ik_xyz([0.28, -0.04, 0.12], q_init=self.cfg.robot.ready_pose_rad, tcp_offset_m=(0.0, 0.0, 0.1425))
+        self.assertLess(ik_err, 0.005)
+        p_check, _ = forward_kinematics(q_sol, tcp_offset_m=(0.0, 0.0, 0.1425))
+        self.assertLess(float(np.linalg.norm(p_check - np.array([0.28, -0.04, 0.12]))), 0.005)
+
+        backend = MockPiperBackend(self.cfg.robot, self.cfg.safety)
+        backend.connect()
+        cameras = MockCameraRig(self.cfg.exterior_camera, self.cfg.wrist_camera)
+        cameras.start()
+        policy = MockPolicyClient(self.cfg, mean_latency_ms=10.0)
+        mover = make_ros2_cartesian_mover(self.cfg, backend, realtime_sleep=False)
+        move_res = mover([0.28, -0.04, 0.12], 0.068)
+        self.assertTrue(move_res["ok"])
+
+        # 3. Verify `push_aside` obstacle-clearing primitive executes 5-stage safe sweep with Z floor clamp
+        recorded_moves = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tk = create_piper_rpent_runtime(
+                cfg=self.cfg,
+                backend=backend,
+                cameras=cameras,
+                policy=policy,
+                intrinsics=CameraIntrinsics(640, 480, 392.0, 391.3, 321.5, 233.2),
+                t_ee_cam=RigidTransform((0.0, 0.0, 0.05), (0.0, 0.0, 0.0, 1.0)),
+                moveit_move_xyz_fn=lambda xyz, g: (recorded_moves.append((list(xyz), g)) or {"ok": True}),
+                memory_dir=Path(tmp),
+                realtime_sleep=False,
+            )
+            self.assertIn("push_aside", tk.list_tools())
+            push_res = tk.execute_tool(
+                "push_aside",
+                xyz=[0.26, 0.00, 0.005],
+                direction_xy=[0.0, 1.0],
+                distance_m=0.12,
+                sweep_waypoints=3,
+            )
+            self.assertTrue(push_res["ok"])
+            self.assertEqual(len(recorded_moves), 6)  # hover + descend + 3 sweep + vertical retreat
+            # Every single waypoint respects min_safe_z_m >= 0.015 m (never slams tabletop!)
+            for xyz_pt, _g in recorded_moves:
+                self.assertGreaterEqual(xyz_pt[2], tk.cfg.min_safe_z_m - 1e-6)
+            # Gripper closed to rigid blade (0.005m) during sweep and reopened (0.068m) at retreat
+            self.assertAlmostEqual(recorded_moves[2][1], 0.005, places=4)
+            self.assertAlmostEqual(recorded_moves[-1][1], 0.068, places=4)
+        cameras.stop()
+        backend.safe_park_and_disconnect(realtime_sleep=False)
+
+        # 4. Verify Card 2 SAM 3 interior mask centroid stays inside a concave C-shaped mask
+        c_mask = np.zeros((100, 100), dtype=bool)
+        c_mask[20:80, 20:35] = True
+        c_mask[20:35, 20:70] = True
+        c_mask[65:80, 20:70] = True
+        u, v, bbox, area, pts = compute_robust_mask_anchor(c_mask)
+        self.assertTrue(c_mask[int(round(v)), int(round(u))])
+        self.assertGreaterEqual(len(pts), 5)
+
+        # 5. Verify read-only preflight doctor passes end-to-end against live local Card 1 + Card 2 servers
+        card1 = LocalCard1VLAServer(host="127.0.0.1", port=0, latency_ms=10.0)
+        card2 = LocalCard2SAM3Server(host="127.0.0.1", port=0, latency_ms=10.0)
+        card1.start()
+        card2.start()
+        try:
+            cfg_pf = load_workspace_config(REPO_ROOT / "configs" / "piper_hardware.yaml")
+            cfg_pf.vla_endpoint.port = card1.port
+            cfg_pf.sam3_endpoint.port = card2.port
+            checks = run_preflight_checks(
+                cfg_pf,
+                skip_ros2=True,
+                check_sam3=True,
+                calibration_json=real_calib if real_calib.exists() else None,
+            )
+            self.assertGreaterEqual(len(checks), 3)
+            for chk in checks:
+                self.assertTrue(chk.passed, f"Preflight check failed: {chk.name} -> {chk.detail}")
+        finally:
+            card1.stop()
+            card2.stop()
+
+        # 6. Verify deploy packager produces clean, tiny tarball (< 500 KB, zero .venv/.git/__pycache__/._*)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_tar = Path(tmp) / "deploy.tar.gz"
+            env = os.environ.copy()
+            env["OUT_TAR"] = str(out_tar)
+            subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "pack_for_deploy.sh")],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(out_tar.exists())
+            self.assertLess(out_tar.stat().st_size, 500 * 1024)
+            with tarfile.open(out_tar, "r:gz") as tf_arc:
+                names = tf_arc.getnames()
+            self.assertTrue(any("client_piper/preflight_check.py" in n for n in names))
+            self.assertTrue(any("server_deploy/pi05_rtc_server.py" in n for n in names))
+            self.assertTrue(any("server_deploy/sam3_grounding_server.py" in n for n in names))
+            self.assertFalse(any("__pycache__" in n or "/._" in n or ".venv" in n for n in names))
 
 
 if __name__ == "__main__":

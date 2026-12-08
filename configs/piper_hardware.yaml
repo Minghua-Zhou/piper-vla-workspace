@@ -55,7 +55,7 @@ cameras:
     name: "realsense_d405"
     type: "realsense"
     serial_number: ""
-    ros2_rgb_topic: "/piper/wrist/color/image_rect_raw"
+    ros2_rgb_topic: "/piper/wrist/color/image_raw"
     ros2_depth_topic: "/piper/wrist/depth/image_rect_raw"
     width: 640
     height: 480

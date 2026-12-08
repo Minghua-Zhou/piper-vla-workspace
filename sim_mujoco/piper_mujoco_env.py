@@ -27,6 +27,7 @@ def build_piper_tabletop_spec(
     cube_pos: Tuple[float, float, float] = (0.30, 0.04, 0.015),
     container_pos: Tuple[float, float, float] = (0.28, -0.18, 0.006),
     distractor_pos: Tuple[float, float, float] = (0.25, 0.15, 0.025),
+    pencil_case_pos: Tuple[float, float, float] = (0.26, 0.01, 0.018),
 ) -> Any:
     """Compose official Menagerie AgileX PiPER arm onto a well-lit tabletop scene with dual cameras."""
     import mujoco  # type: ignore
@@ -88,6 +89,18 @@ def build_piper_tabletop_spec(
         mass=0.06,
         rgba=[0.18, 0.72, 0.36, 1.0],
         friction=[1.0, 0.01, 0.001],
+    )
+
+    # Blocking red pencil case obstacle (for Project B `push_aside` obstacle clearing)
+    pcase = spec.worldbody.add_body(name="red_pencil_case", pos=list(pencil_case_pos))
+    pcase.add_freejoint(name="red_pencil_case_joint")
+    pcase.add_geom(
+        name="red_pencil_case_geom",
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[0.022, 0.055, 0.016],
+        mass=0.05,
+        rgba=[0.84, 0.16, 0.14, 1.0],
+        friction=[0.5, 0.005, 0.0001],
     )
 
     # Target orange container tray

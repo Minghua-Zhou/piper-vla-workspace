@@ -4,37 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "piper-vla-workspace"
-version = "0.1.0"
-description = "Unified Mac-dev / Colab-train / Split-GPU-serve / Linux-PiPER-control workspace for OpenPI pi0.5 (Project A) and RPent Harness VLA (Project B)."
+version = "0.2.0"
+description = "Full-PyTorch Mac-dev / Colab-train / Split-GPU-serve / Ubuntu-ROS2-PiPER workspace for LeRobot pi05 LoRA + RTC (Project A) and RPent Harness VLA (Project B)."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
-# Mac 开发机：纯本地 Mock 测试 + Colab 遥控
 dev-mac = [
     "pyyaml>=6.0",
     "numpy>=1.24",
+    "Pillow>=10.0",
     "pytest>=7.4",
 ]
 
-# Linux 控臂电脑（项目 A 推理客户端 + 双相机 + pyAgxArm）
-client-linux = [
+# Ubuntu + ROS 2 Jazzy robot host (zero PyTorch / LeRobot / gRPC conflict!)
+client-linux-ros2 = [
     "numpy>=1.24",
     "pyyaml>=6.0",
-    "python-can>=4.3",
-    "opencv-python>=4.8",
-    "pyrealsense2>=2.55",
-    "websockets>=12.0",
-    "msgpack>=1.0",
-    # 以下两个硬件/客户端包建议按 README 命令从官方仓库安装：
-    # pip install "git+https://github.com/agilexrobotics/pyAgxArm.git"
-    # pip install -e /path/to/openpi/packages/openpi-client
+    "Pillow>=10.0",
 ]
-
-# 租用 GPU 卡 1（OpenPI pi0.5 推理服务）请使用 OpenPI 官方 uv 环境，
-# 租用 GPU 卡 2（SAM 3 视觉定位服务）请使用 SAM 3 / RPent 独立环境。
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["client_piper*", "rpent_piper*", "train_colab*"]
+include = ["client_piper*", "rpent_piper*", "server_deploy*", "train_colab*"]

@@ -34,6 +34,7 @@ class PiperBackend(ABC):
         self._cmd_initialized = False
         self._last_cmd_joints = list(robot_cfg.park_pose_rad)
         self._last_cmd_gripper = robot_cfg.gripper_max_m
+        self.peak_joint_speed_rad_s: float = 0.0
 
     @property
     def is_connected(self) -> bool:
@@ -78,6 +79,9 @@ class PiperBackend(ABC):
             actual_joints_rad=state.joints_rad,
         )
         self._write_hardware(res.joints_rad, res.gripper_m, res.gripper_force)
+        if dt > 1e-6:
+            step_disp = max(abs(n - o) for o, n in zip(self._last_cmd_joints, res.joints_rad))
+            self.peak_joint_speed_rad_s = max(self.peak_joint_speed_rad_s, step_disp / dt)
         self._last_cmd_joints = list(res.joints_rad)
         self._last_cmd_gripper = res.gripper_m
         return res

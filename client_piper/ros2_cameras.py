@@ -3,18 +3,42 @@
 在 Ubuntu + ROS 2 Jazzy 宿主机上，`c960.launch.py` (`usb_cam`) 与 `wrist_existing.launch.py`
 (`realsense2_camera`) 已独占打开两路相机 USB 句柄。本模块直接订阅 ROS 2 `sensor_msgs/Image`
 话题（不依赖 `cv_bridge`，纯 NumPy 解码，彻底避免 Ubuntu 24.04 Python 3.12 ABI 冲突）：
-  - 全局相机 C960: `/global_cam/image_raw` -> `observation.images.global` (RGB uint8)
-  - 腕部相机 D405: `/wrist_cam/color/image_raw` -> `observation.images.wrist` (RGB uint8)
-  - 腕部深度流（项目 B 可选）: `/wrist_cam/aligned_depth_to_color/image_raw` -> float32 米制深度图
+  - 全局相机 C960: `/piper/global/image_raw` -> `observation.images.global` (RGB uint8)
+  - 腕部相机 D405: `/piper/wrist/color/image_raw` -> `observation.images.wrist` (RGB uint8)
+  - 腕部深度流（项目 B 可选）: `/piper/wrist/depth/image_rect_raw` -> float32 米制深度图
+支持 `rgb8`/`bgr8`/`rgba8`/`bgra8`/`yuyv`/`yuv422_yuy2`/`16UC1`/`32FC1`、行对齐 `msg.step`
+处理、RELIABLE/BEST_EFFORT 自动兼容 QoS 与 `SingleThreadedExecutor` 安全退出。
 """
 from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from client_piper.cameras import CameraRig, DualCameraFrame
 from client_piper.config import CameraSpec
+
+
+def _yuyv_to_rgb(yuyv_rows: Any, height: int, width: int) -> Any:
+    """Convert H x (W*2) uint8 YUYV422 packed buffer to H x W x 3 uint8 RGB (BT.601)."""
+    import numpy as np  # type: ignore
+
+    packed = yuyv_rows[:, : width * 2].reshape((height, width // 2, 4)).astype(np.float32)
+    y0 = packed[:, :, 0]
+    u = packed[:, :, 1] - 128.0
+    y1 = packed[:, :, 2]
+    v = packed[:, :, 3] - 128.0
+
+    y = np.empty((height, width), dtype=np.float32)
+    y[:, 0::2] = y0
+    y[:, 1::2] = y1
+    u_full = np.repeat(u, 2, axis=1)
+    v_full = np.repeat(v, 2, axis=1)
+
+    r = np.clip(y + 1.402 * v_full, 0.0, 255.0)
+    g = np.clip(y - 0.344136 * u_full - 0.714136 * v_full, 0.0, 255.0)
+    b = np.clip(y + 1.772 * u_full, 0.0, 255.0)
+    return np.stack([r, g, b], axis=-1).astype(np.uint8)
 
 
 def decode_ros_image_msg(msg: Any) -> Any:
@@ -23,21 +47,34 @@ def decode_ros_image_msg(msg: Any) -> Any:
 
     height = int(msg.height)
     width = int(msg.width)
-    encoding = str(msg.encoding).lower()
+    encoding = str(msg.encoding).lower().strip()
     raw_bytes = bytes(msg.data)
+    step = int(getattr(msg, "step", 0) or 0)
+
+    def _rows(min_row_bytes: int) -> Any:
+        row_stride = step if step >= min_row_bytes else min_row_bytes
+        return np.frombuffer(raw_bytes, dtype=np.uint8, count=height * row_stride).reshape(
+            (height, row_stride)
+        )
 
     if encoding in ("rgb8", "bgr8"):
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((height, width, 3))
+        rows = _rows(width * 3)[:, : width * 3]
+        arr = rows.reshape((height, width, 3))
         return arr[:, :, ::-1].copy() if encoding == "bgr8" else arr.copy()
     if encoding in ("rgba8", "bgra8"):
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((height, width, 4))
-        rgb = arr[:, :, :3]
+        rows = _rows(width * 4)[:, : width * 4]
+        rgb = rows.reshape((height, width, 4))[:, :, :3]
         return rgb[:, :, ::-1].copy() if encoding == "bgra8" else rgb.copy()
+    if encoding in ("yuyv", "yuv422_yuy2", "yuv422"):
+        rows = _rows(width * 2)
+        return _yuyv_to_rgb(rows, height, width)
     if encoding in ("16uc1", "mono16"):
-        depth_mm = np.frombuffer(raw_bytes, dtype=np.uint16).reshape((height, width))
+        rows = _rows(width * 2)[:, : width * 2]
+        depth_mm = np.ascontiguousarray(rows).view(np.uint16).reshape((height, width))
         return depth_mm.astype(np.float32) * 0.001
     if encoding == "32fc1":
-        return np.frombuffer(raw_bytes, dtype=np.float32).reshape((height, width)).copy()
+        rows = _rows(width * 4)[:, : width * 4]
+        return np.ascontiguousarray(rows).view(np.float32).reshape((height, width)).copy()
     raise ValueError(f"Unsupported ROS 2 Image encoding: {msg.encoding!r}")
 
 
@@ -61,8 +98,19 @@ def resize_rgb_nearest_or_pil(img: Any, size_hw: Tuple[int, int]) -> Any:
         return img[ys][:, xs].copy()
 
 
+def _sensor_compatible_qos(depth: int = 5) -> Any:
+    """BEST_EFFORT subscriber is DDS-compatible with BOTH RELIABLE and BEST_EFFORT camera publishers."""
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy  # type: ignore
+
+    return QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=depth,
+    )
+
+
 class ROS2DualCameraRig(CameraRig):
-    """Thread-safe ROS 2 Jazzy dual-camera rig with staleness protection."""
+    """Thread-safe ROS 2 Jazzy dual-camera rig with staleness protection & clean executor teardown."""
 
     def __init__(
         self,
@@ -80,20 +128,33 @@ class ROS2DualCameraRig(CameraRig):
         self.max_frame_age_s = max_frame_age_s
         self.resize_for_policy = resize_for_policy
 
-        self.ext_topic = exterior_cfg.ros2_rgb_topic or "/global_cam/image_raw"
-        self.wrist_topic = wrist_cfg.ros2_rgb_topic or "/wrist_cam/color/image_raw"
-        self.depth_topic = wrist_cfg.ros2_depth_topic or "/wrist_cam/aligned_depth_to_color/image_raw"
+        self.ext_topic = exterior_cfg.ros2_rgb_topic or "/piper/global/image_raw"
+        self.wrist_topic = wrist_cfg.ros2_rgb_topic or "/piper/wrist/color/image_raw"
+        self.depth_topic = wrist_cfg.ros2_depth_topic or "/piper/wrist/depth/image_rect_raw"
 
         self._lock = threading.Lock()
         self._ext_rgb: Optional[Any] = None
         self._ext_stamp: float = 0.0
+        self._ext_first_s: float = 0.0
+        self._ext_count: int = 0
+        self._ext_encoding: str = ""
+
         self._wrist_rgb: Optional[Any] = None
         self._wrist_stamp: float = 0.0
+        self._wrist_first_s: float = 0.0
+        self._wrist_count: int = 0
+        self._wrist_encoding: str = ""
+
         self._wrist_depth: Optional[Any] = None
         self._depth_stamp: float = 0.0
+        self._depth_first_s: float = 0.0
+        self._depth_count: int = 0
+        self._depth_encoding: str = ""
 
         self._rclpy: Any = None
         self._node: Any = None
+        self._executor: Any = None
+        self._spin_stop = threading.Event()
         self._spin_thread: Optional[threading.Thread] = None
         self._started = False
 
@@ -101,27 +162,55 @@ class ROS2DualCameraRig(CameraRig):
         img = decode_ros_image_msg(msg)
         if self.resize_for_policy:
             img = resize_rgb_nearest_or_pil(img, self.exterior_cfg.policy_size)
+        now = time.monotonic()
         with self._lock:
             self._ext_rgb = img
-            self._ext_stamp = time.monotonic()
+            self._ext_stamp = now
+            self._ext_encoding = str(getattr(msg, "encoding", ""))
+            if self._ext_count == 0:
+                self._ext_first_s = now
+            self._ext_count += 1
 
     def _on_wrist_image(self, msg: Any) -> None:
         img = decode_ros_image_msg(msg)
         if self.resize_for_policy:
             img = resize_rgb_nearest_or_pil(img, self.wrist_cfg.policy_size)
+        now = time.monotonic()
         with self._lock:
             self._wrist_rgb = img
-            self._wrist_stamp = time.monotonic()
+            self._wrist_stamp = now
+            self._wrist_encoding = str(getattr(msg, "encoding", ""))
+            if self._wrist_count == 0:
+                self._wrist_first_s = now
+            self._wrist_count += 1
 
     def _on_wrist_depth(self, msg: Any) -> None:
         depth = decode_ros_image_msg(msg)
+        now = time.monotonic()
         with self._lock:
             self._wrist_depth = depth
-            self._depth_stamp = time.monotonic()
+            self._depth_stamp = now
+            self._depth_encoding = str(getattr(msg, "encoding", ""))
+            if self._depth_count == 0:
+                self._depth_first_s = now
+            self._depth_count += 1
+
+    def _spin_loop(self) -> None:
+        while not self._spin_stop.is_set():
+            if self._rclpy is not None and not self._rclpy.ok():
+                break
+            try:
+                if self._executor is not None:
+                    self._executor.spin_once(timeout_sec=0.02)
+            except Exception:
+                if self._spin_stop.is_set():
+                    break
+                time.sleep(0.01)
 
     def start(self) -> None:
         try:
             import rclpy  # type: ignore
+            from rclpy.executors import SingleThreadedExecutor  # type: ignore
             from sensor_msgs.msg import Image  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
@@ -132,13 +221,17 @@ class ROS2DualCameraRig(CameraRig):
         if not rclpy.ok():
             rclpy.init()
         self._node = rclpy.create_node(self.node_name)
-        self._node.create_subscription(Image, self.ext_topic, self._on_exterior_image, 5)
-        self._node.create_subscription(Image, self.wrist_topic, self._on_wrist_image, 5)
+        qos = _sensor_compatible_qos(depth=5)
+        self._node.create_subscription(Image, self.ext_topic, self._on_exterior_image, qos)
+        self._node.create_subscription(Image, self.wrist_topic, self._on_wrist_image, qos)
         if self.wrist_cfg.enable_depth and self.depth_topic:
-            self._node.create_subscription(Image, self.depth_topic, self._on_wrist_depth, 5)
+            self._node.create_subscription(Image, self.depth_topic, self._on_wrist_depth, qos)
 
+        self._executor = SingleThreadedExecutor()
+        self._executor.add_node(self._node)
+        self._spin_stop.clear()
         self._spin_thread = threading.Thread(
-            target=rclpy.spin, args=(self._node,), daemon=True
+            target=self._spin_loop, name=f"{self.node_name}-spin", daemon=True
         )
         self._spin_thread.start()
 
@@ -150,10 +243,51 @@ class ROS2DualCameraRig(CameraRig):
                     return
             time.sleep(0.02)
 
+        missing = []
+        with self._lock:
+            if self._ext_rgb is None:
+                missing.append(self.ext_topic)
+            if self._wrist_rgb is None:
+                missing.append(self.wrist_topic)
         self.stop()
         raise TimeoutError(
-            f"Timed out waiting for dual ROS 2 cameras: `{self.ext_topic}` & `{self.wrist_topic}`."
+            f"Timed out waiting for ROS 2 camera stream(s): {', '.join(missing)} "
+            f"(waited {self.startup_timeout_s:.1f}s)."
         )
+
+    def read_diagnostics(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            def _hz(cnt: int, t0: float) -> float:
+                dt = now - t0
+                return (cnt - 1) / dt if cnt > 1 and dt > 1e-3 else 0.0
+
+            return {
+                "exterior": {
+                    "topic": self.ext_topic,
+                    "count": self._ext_count,
+                    "hz": _hz(self._ext_count, self._ext_first_s),
+                    "encoding": self._ext_encoding,
+                    "shape": list(self._ext_rgb.shape) if self._ext_rgb is not None else None,
+                    "age_s": (now - self._ext_stamp) if self._ext_stamp > 0 else float("inf"),
+                },
+                "wrist": {
+                    "topic": self.wrist_topic,
+                    "count": self._wrist_count,
+                    "hz": _hz(self._wrist_count, self._wrist_first_s),
+                    "encoding": self._wrist_encoding,
+                    "shape": list(self._wrist_rgb.shape) if self._wrist_rgb is not None else None,
+                    "age_s": (now - self._wrist_stamp) if self._wrist_stamp > 0 else float("inf"),
+                },
+                "depth": {
+                    "topic": self.depth_topic,
+                    "count": self._depth_count,
+                    "hz": _hz(self._depth_count, self._depth_first_s),
+                    "encoding": self._depth_encoding,
+                    "shape": list(self._wrist_depth.shape) if self._wrist_depth is not None else None,
+                    "age_s": (now - self._depth_stamp) if self._depth_stamp > 0 else float("inf"),
+                },
+            }
 
     def capture(self) -> DualCameraFrame:
         now = time.monotonic()
@@ -179,6 +313,24 @@ class ROS2DualCameraRig(CameraRig):
 
     def stop(self) -> None:
         self._started = False
+        self._spin_stop.set()
+        if self._spin_thread is not None and self._spin_thread.is_alive():
+            self._spin_thread.join(timeout=1.0)
+        self._spin_thread = None
+        if self._executor is not None and self._node is not None:
+            try:
+                self._executor.remove_node(self._node)
+            except Exception:
+                pass
+        if self._executor is not None:
+            try:
+                self._executor.shutdown()
+            except Exception:
+                pass
+            self._executor = None
         if self._node is not None:
-            self._node.destroy_node()
+            try:
+                self._node.destroy_node()
+            except Exception:
+                pass
             self._node = None

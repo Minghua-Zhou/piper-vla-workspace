@@ -29,9 +29,10 @@ class PiperRobotSpec:
     system_prompt: str = (
         "You are controlling a single-arm AgileX PiPER (6-DoF + parallel gripper) with a wrist "
         "RealSense D405 RGB-D camera and an exterior eMeet C960 camera. "
-        "Use `segment` (SAM 3) + `back_project` for 3D grounding, `stage_above` (MoveIt 2) to place "
-        "the wrist into pi05's in-distribution view, `pi0_pick` (frozen LeRobot pi05) strictly for "
-        "short-burst local contact grasping, and `move_to` + `release` for collision-free transport."
+        "Use `segment` (SAM 3) + `back_project` for 3D grounding, `push_aside` to clear blocking "
+        "obstacles cleanly, `stage_above` to place the wrist into pi05's in-distribution view, "
+        "`pi0_pick` (frozen LeRobot pi05) strictly for short-burst local contact grasping, and "
+        "`move_to` + `release` for collision-free transport."
     )
 
 
@@ -62,4 +63,5 @@ def get_toolkit(
         move_to_xyz_fn=runtime_kwargs["move_to_xyz_fn"],
         set_gripper_fn=runtime_kwargs["set_gripper_fn"],
         vla_pick_fn=runtime_kwargs["vla_pick_fn"],
+        calib_bundle=runtime_kwargs.get("calib_bundle"),
     )
