@@ -33,6 +33,7 @@ LOCAL_OUT_DIR="${LOCAL_OUT_DIR:-./checkpoints/${JOB_NAME}}"
 SESSION_NAME="${SESSION_NAME:-piper-pi05-${JOB_NAME}}"
 KEEP_ON_FAILURE="${KEEP_ON_FAILURE:-true}"        # 失败时默认保留实例与已上传数据！
 AUTO_STOP_ON_SUCCESS="${AUTO_STOP_ON_SUCCESS:-true}"
+DETACH="${DETACH:-true}"                          # 默认在 Colab 后台 setsid/nohup 独立跑，彻底免疫 Mac 代理断线！
 DRY_RUN="${DRY_RUN:-false}"
 
 if [[ -z "${LOCAL_DATASET_DIR}" && "${DATASET_REPO_ID}" == "local/piper_joycon_v1" ]]; then
@@ -137,20 +138,23 @@ else
 fi
 
 echo "[2/5] 【依赖前置自检】检查/安装 lerobot[pi] + peft + av<17 并校验 lerobot-train 可启动..."
-colab ssh --force -s "${SESSION_NAME}" -- "set -e
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-if command -v lerobot-train >/dev/null 2>&1 && lerobot-train --help >/dev/null 2>&1; then
-  echo '[Preflight OK] 已复用到就绪的 lerobot + PyAV<17 环境，0 秒跳过重装！'
-else
-  if [ ! -d /content/lerobot ]; then
-    git clone --depth 1 https://github.com/huggingface/lerobot.git /content/lerobot
-  fi
-  cd /content/lerobot
-  pip install -q -e '.[pi]' peft 'av>=14.2.0,<17.0.0'
-  lerobot-train --help >/dev/null
-  echo '[Preflight OK] lerobot + PyAV<17 + CUDA 环境全部就绪！'
-fi"
-sleep 2
+cat <<'PYEOF' | colab exec -s "${SESSION_NAME}" --timeout 600
+import os, shutil, subprocess
+print(subprocess.getoutput("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"), flush=True)
+ok = (
+    os.path.isdir("/content/lerobot")
+    and shutil.which("lerobot-train") is not None
+    and subprocess.run(["lerobot-train", "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+)
+if ok:
+    print("[Preflight OK] 已复用到就绪的 lerobot + PyAV<17 环境，0 秒跳过重装！", flush=True)
+else:
+    if not os.path.isdir("/content/lerobot"):
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/huggingface/lerobot.git", "/content/lerobot"], check=True)
+    subprocess.run(["pip", "install", "-q", "-e", ".[pi]", "peft", "av>=14.2.0,<17.0.0"], cwd="/content/lerobot", check=True)
+    subprocess.run(["lerobot-train", "--help"], stdout=subprocess.DEVNULL, check=True)
+    print("[Preflight OK] lerobot + PyAV<17 + CUDA 环境全部就绪！", flush=True)
+PYEOF
 
 if [[ -n "${LOCAL_DATASET_DIR}" ]]; then
   if colab ssh --force -s "${SESSION_NAME}" -- "test -f '${REMOTE_DATASET_ROOT}/meta/info.json' && test -f '${REMOTE_DATASET_ROOT}/data/chunk-000/file-000.parquet'" >/dev/null 2>&1; then
@@ -167,9 +171,9 @@ else
 fi
 
 echo "[4/5] 上传训练驱动脚本并启动 LeRobot 原生 pi05 LoRA 训练..."
-sleep 2
-ssh "${SSH_OPTS[@]}" root@colab-runtime "mkdir -p /content/workspace && cat > /content/workspace/colab_train_lerobot_pi05.py" < train_colab/colab_train_lerobot_pi05.py
-sleep 2
+# 用 colab upload 传 8KB 脚本（不抢 SSH 槽位，避免 HTTP 429！）
+colab exec -s "${SESSION_NAME}" <<< "import os; os.makedirs('/content/workspace', exist_ok=True)" >/dev/null
+colab upload -s "${SESSION_NAME}" train_colab/colab_train_lerobot_pi05.py /content/workspace/colab_train_lerobot_pi05.py
 
 REMOTE_RUN="python3 -u /content/workspace/colab_train_lerobot_pi05.py"
 for arg in "${PY_ARGS[@]}"; do
@@ -177,6 +181,47 @@ for arg in "${PY_ARGS[@]}"; do
 done
 if [[ -n "${HF_TOKEN:-}" ]]; then
   REMOTE_RUN="HF_TOKEN=$(printf '%q' "${HF_TOKEN}") ${REMOTE_RUN}"
+fi
+
+if [[ "${DETACH}" == "true" ]]; then
+  # 通过 Colab Jupyter Kernel 直接在远端 setsid/nohup 后台拉起（零 SSH、零 429、彻底免疫本机代理断线！）
+  REMOTE_LOG="/content/workspace/${JOB_NAME}_train.log"
+  REMOTE_PID="/content/workspace/${JOB_NAME}_train.pid"
+  cat <<'PYEOF' | colab exec -s "${SESSION_NAME}" --timeout 60 --env "REMOTE_RUN=${REMOTE_RUN}" --env "REMOTE_LOG=${REMOTE_LOG}" --env "REMOTE_PID=${REMOTE_PID}"
+import os, subprocess, time
+cmd = os.environ["REMOTE_RUN"]
+log_path = os.environ["REMOTE_LOG"]
+pid_path = os.environ["REMOTE_PID"]
+os.makedirs("/content/workspace", exist_ok=True)
+with open(log_path, "wb") as lf:
+    proc = subprocess.Popen(
+        ["bash", "-lc", cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+with open(pid_path, "w") as pf:
+    pf.write(str(proc.pid))
+time.sleep(5)
+print(f"[Detached OK] Colab 后台训练已启动！PID={proc.pid} | alive={proc.poll() is None}")
+with open(log_path, "r", errors="replace") as f:
+    print(f.read()[-1500:])
+PYEOF
+  echo ""
+  echo "=================================================================="
+  echo "[Detached] 训练已在 Colab 机房独立后台运行，彻底不受本机代理/休眠影响！"
+  echo "  • 随时看最新训练日志 & GPU 利用率："
+  echo "      echo \"import subprocess; print(subprocess.getoutput('nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader')); print(open('${REMOTE_LOG}').read()[-2500:])\" | colab exec -s ${SESSION_NAME}"
+  echo "  • 或直接在浏览器打开这台运行中的 Colab："
+  echo "      colab url -s ${SESSION_NAME} --open"
+  echo "  • 训完权重会自动推送到 HF (${PUSH_TO_HUB_REPO:-未设})，确认完成后记得手动停机防扣 CU："
+  echo "      colab stop -s ${SESSION_NAME}"
+  echo "=================================================================="
+  # 后台模式不能在退出脚本时自动销毁刚拉起的机器
+  KEEP_ON_FAILURE="true"
+  AUTO_STOP_ON_SUCCESS="false"
+  exit 0
 fi
 
 colab ssh --force -s "${SESSION_NAME}" -- "${REMOTE_RUN}"

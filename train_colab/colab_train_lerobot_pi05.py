@@ -161,16 +161,28 @@ def main() -> None:
         print(f"[Info] Google Drive not mounted; saving outputs to {out_base}", flush=True)
     output_dir = out_base / args.job_name
 
-    # 2. Ensure upstream LeRobot (with pi05 + peft + PyAV <17) is installed
+    # 2. Ensure upstream LeRobot (with pi05 + peft + PyAV <17) is installed (skip if already working!)
     # NOTE: PyAV 17.1.0 removed `av.option`, breaking lerobot/datasets/pyav_utils.py -> pin av<17.0.0!
     lerobot_dir = Path("/content/lerobot")
-    if not lerobot_dir.exists():
-        run_cmd(["git", "clone", "--depth", "1", "https://github.com/huggingface/lerobot.git", str(lerobot_dir)], dry_run=args.dry_run)
-    run_cmd(["pip", "install", "-q", "-e", ".[pi]", "peft", "av>=14.2.0,<17.0.0"], cwd=lerobot_dir, dry_run=args.dry_run)
-    # Fail-fast import check before long operations
-    run_cmd(["lerobot-train", "--help"], cwd=lerobot_dir, dry_run=args.dry_run) if args.dry_run else subprocess.run(
-        ["lerobot-train", "--help"], cwd=str(lerobot_dir), stdout=subprocess.DEVNULL, check=True
+    already_installed = (
+        not args.dry_run
+        and lerobot_dir.exists()
+        and shutil.which("lerobot-train") is not None
+        and subprocess.run(
+            ["lerobot-train", "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode
+        == 0
     )
+    if already_installed:
+        print("[Deps] lerobot + PyAV<17 already installed & verified -> skipping pip install.", flush=True)
+    else:
+        if not lerobot_dir.exists():
+            run_cmd(["git", "clone", "--depth", "1", "https://github.com/huggingface/lerobot.git", str(lerobot_dir)], dry_run=args.dry_run)
+        run_cmd(["pip", "install", "-q", "-e", ".[pi]", "peft", "av>=14.2.0,<17.0.0"], cwd=lerobot_dir, dry_run=args.dry_run)
+        if args.dry_run:
+            run_cmd(["lerobot-train", "--help"], cwd=lerobot_dir, dry_run=True)
+        else:
+            subprocess.run(["lerobot-train", "--help"], cwd=str(lerobot_dir), stdout=subprocess.DEVNULL, check=True)
 
     # 3. Quantile stats gate: auto-skip if local merged dataset already has q01/q99!
     already_has_q = local_dataset_has_quantiles(args.dataset_root)
