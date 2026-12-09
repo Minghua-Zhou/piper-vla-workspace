@@ -24,6 +24,7 @@ PORT="${PORT:-8000}"
 CUDA_DEVICE="${CUDA_DEVICE:-0}"
 FPS="${FPS:-15}"
 POLICY_PATH="${POLICY_PATH:-goldfish333/piper_pi05_lora_v1}"
+POLICY_SUBFOLDER="${POLICY_SUBFOLDER:-}"
 RTC_ENABLED="${RTC_ENABLED:-true}"
 EXECUTION_HORIZON="${EXECUTION_HORIZON:-15}"
 SERVER_MODE="${SERVER_MODE:-http_rtc}"
@@ -31,7 +32,7 @@ SERVER_MODE="${SERVER_MODE:-http_rtc}"
 echo "============================================================"
 echo "[GPU Card 1] 启动 LeRobot PyTorch π₀.₅ + PEFT LoRA 推理服务"
 echo "  Mode:        ${SERVER_MODE}"
-echo "  Policy:      ${POLICY_PATH}"
+echo "  Policy:      ${POLICY_PATH}${POLICY_SUBFOLDER:+/${POLICY_SUBFOLDER}}"
 echo "  GPU:         CUDA_VISIBLE_DEVICES=${CUDA_DEVICE}"
 echo "  RTC Enabled: ${RTC_ENABLED} (execution_horizon=${EXECUTION_HORIZON})"
 echo "  Listen:      ${HOST}:${PORT} (15 Hz contract)"
@@ -48,9 +49,14 @@ if [[ "${SERVER_MODE}" == "http_rtc" ]]; then
   if [[ "${RTC_ENABLED}" != "true" ]]; then
     RTC_FLAG="--no-rtc"
   fi
+  SUB_ARGS=()
+  if [[ -n "${POLICY_SUBFOLDER}" ]]; then
+    SUB_ARGS+=(--subfolder "${POLICY_SUBFOLDER}")
+  fi
   CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}" \
   python3 -u "${SCRIPT_DIR}/pi05_rtc_server.py" \
     --policy-path "${POLICY_PATH}" \
+    ${SUB_ARGS[@]+"${SUB_ARGS[@]}"} \
     --host "${HOST}" \
     --port "${PORT}" \
     "${RTC_FLAG}" \

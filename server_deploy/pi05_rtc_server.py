@@ -36,6 +36,68 @@ def decode_b64_rgb(img_b64: str) -> Any:
     return np.asarray(img, dtype=np.uint8)
 
 
+def _resolve_policy_dir(policy_path: str, subfolder: str = "") -> str:
+    """Resolve a local path or HF repo (+ optional subfolder like `checkpoints/017500`) to a clean local model dir.
+
+    Downloading a subfolder via `snapshot_download` and handing a normal local directory to
+    `PI05Config` / `PI05Policy` / `PeftModel` / `make_pre_post_processors` avoids every `subfolder=`
+    forwarding quirk across `lerobot`, `peft`, and `transformers`!
+    """
+    p = Path(policy_path)
+    if p.exists():
+        resolved = p / subfolder if subfolder else p
+        if not resolved.exists():
+            raise FileNotFoundError(f"Local policy path not found: {resolved}")
+        return str(resolved)
+
+    # Remote Hugging Face Hub repo
+    token = os.environ.get("HF_TOKEN") or None
+    try:
+        from huggingface_hub import HfApi, snapshot_download  # type: ignore
+
+        api = HfApi(token=token)
+        files = api.list_repo_files(repo_id=policy_path, repo_type="model")
+        chosen_sub = subfolder.strip("/")
+        if not chosen_sub and "config.json" not in files:
+            # Auto-pick highest numbered `checkpoints/<step>/config.json` when root has no final export
+            ckpt_steps = sorted(
+                {
+                    f.split("/")[1]
+                    for f in files
+                    if f.startswith("checkpoints/") and f.endswith("/config.json") and len(f.split("/")) == 3
+                }
+            )
+            if ckpt_steps:
+                chosen_sub = f"checkpoints/{ckpt_steps[-1]}"
+                print(
+                    f"[Card1] Auto-selected latest milestone checkpoint `{chosen_sub}` in `{policy_path}`.",
+                    flush=True,
+                )
+
+        if chosen_sub:
+            snap_dir = snapshot_download(
+                repo_id=policy_path,
+                repo_type="model",
+                allow_patterns=[f"{chosen_sub}/*"],
+                token=token,
+            )
+            local_dir = Path(snap_dir) / chosen_sub
+            if not (local_dir / "config.json").is_file():
+                raise FileNotFoundError(
+                    f"Downloaded `{policy_path}/{chosen_sub}` but `config.json` is missing."
+                )
+            print(f"[Card1] Materialized HF subfolder to local dir: {local_dir}", flush=True)
+            return str(local_dir)
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        if subfolder:
+            raise RuntimeError(
+                f"Failed to download HF subfolder `{policy_path}/{subfolder}`: {exc}"
+            ) from exc
+    return policy_path
+
+
 def _has_peft_adapter(policy_path: str) -> bool:
     p = Path(policy_path)
     if p.exists():
@@ -57,6 +119,7 @@ class Pi05RTCEngine:
     def __init__(
         self,
         policy_path: str,
+        subfolder: str = "",
         device: str = "cuda",
         rtc_enabled: bool = True,
         rtc_execution_horizon: int = 15,
@@ -69,7 +132,8 @@ class Pi05RTCEngine:
         from lerobot.policies.pi05 import PI05Config, PI05Policy  # type: ignore
 
         self.torch = torch
-        self.policy_path = policy_path
+        self.policy_label = f"{policy_path}/{subfolder}".rstrip("/") if subfolder else policy_path
+        self.policy_path = _resolve_policy_dir(policy_path, subfolder=subfolder)
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
         self.rtc_enabled_default = bool(rtc_enabled)
         self.rtc_execution_horizon = int(rtc_execution_horizon)
@@ -78,8 +142,8 @@ class Pi05RTCEngine:
         self._last_norm_chunk: Optional[Any] = None  # Cached normalized tensor [1, chunk_size, action_dim]
         self._chunk_seq: int = 0
 
-        print(f"[Card1] Loading PI05Config from: {policy_path}", flush=True)
-        self.policy_cfg = PI05Config.from_pretrained(policy_path)
+        print(f"[Card1] Loading PI05Config from: {self.policy_path} (source={self.policy_label})", flush=True)
+        self.policy_cfg = PI05Config.from_pretrained(self.policy_path)
         self.policy_cfg.device = str(self.device)
         if hasattr(self.policy_cfg, "dtype"):
             self.policy_cfg.dtype = dtype
@@ -103,21 +167,21 @@ class Pi05RTCEngine:
             print(f"[Card1][Warn] Could not configure official RTCConfig ({exc}); standard chunking active.", flush=True)
 
         # Load policy (auto-detecting PEFT LoRA checkpoints cleanly)
-        is_peft = _has_peft_adapter(policy_path)
+        is_peft = _has_peft_adapter(self.policy_path)
         policy = None
         if is_peft:
             print("[Card1] Detected PEFT LoRA adapter (`adapter_config.json`) -> loading base + adapter...", flush=True)
             try:
-                policy = PI05Policy.from_pretrained(policy_path, config=self.policy_cfg)
+                policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
             except Exception as direct_exc:
                 print(f"[Card1] Direct from_pretrained note ({direct_exc}); using PeftModel loader...", flush=True)
                 from peft import PeftConfig, PeftModel  # type: ignore
 
-                peft_cfg = PeftConfig.from_pretrained(policy_path)
+                peft_cfg = PeftConfig.from_pretrained(self.policy_path)
                 base_id = getattr(peft_cfg, "base_model_name_or_path", None) or "lerobot/pi05_base"
                 print(f"[Card1] Loading base PI05Policy: {base_id}", flush=True)
                 base_policy = PI05Policy.from_pretrained(base_id, config=self.policy_cfg)
-                policy = PeftModel.from_pretrained(base_policy, policy_path)
+                policy = PeftModel.from_pretrained(base_policy, self.policy_path)
                 if merge_lora and hasattr(policy, "merge_and_unload"):
                     try:
                         policy = policy.merge_and_unload()
@@ -125,14 +189,14 @@ class Pi05RTCEngine:
                     except Exception as merge_exc:
                         print(f"[Card1][Warn] Keeping unmerged PeftModel ({merge_exc}).", flush=True)
         else:
-            policy = PI05Policy.from_pretrained(policy_path, config=self.policy_cfg)
+            policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
 
         self.policy = policy.to(self.device).eval()
 
         # Load official pre/post processors (including trained QUANTILES stats & tokenizer)
         self.preprocess, self.postprocess = make_pre_post_processors(
             self.policy_cfg,
-            pretrained_path=policy_path,
+            pretrained_path=self.policy_path,
             preprocessor_overrides={"device_processor": {"device": str(self.device)}},
         )
         self._predict_sig = inspect.signature(self.policy.predict_action_chunk)
@@ -285,7 +349,8 @@ class Pi05RTCEngine:
         return {
             "ok": True,
             "service": "piper_pi05_rtc_server",
-            "policy_path": self.policy_path,
+            "policy_path": self.policy_label,
+            "local_dir": self.policy_path,
             "device": str(self.device),
             "rtc_supported": self._rtc_supported,
             "rtc_enabled_default": self.rtc_enabled_default,
@@ -364,6 +429,11 @@ def make_handler(engine: Pi05RTCEngine):
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Card 1 LeRobot PyTorch pi05 + LoRA + Official RTC Server")
     p.add_argument("--policy-path", required=True, help="HF repo ID or local pretrained_model dir")
+    p.add_argument(
+        "--subfolder",
+        default="",
+        help="Optional HF repo subfolder (e.g. `checkpoints/017500`); auto-picks latest checkpoint if root has no config.json",
+    )
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--device", default="cuda")
@@ -379,6 +449,7 @@ def main() -> None:
     args = parse_args()
     engine = Pi05RTCEngine(
         policy_path=args.policy_path,
+        subfolder=args.subfolder,
         device=args.device,
         rtc_enabled=args.rtc_enabled,
         rtc_execution_horizon=args.execution_horizon,
