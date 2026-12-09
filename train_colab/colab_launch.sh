@@ -26,8 +26,16 @@ GPU_TYPE="${GPU_TYPE:-AUTO}"                      # AUTO(先试A100再退L4) / A
 HIGH_MEM="${HIGH_MEM:-false}"                     # 默认 Standard 避免 High-RAM 503
 LOCAL_DATASET_DIR="${LOCAL_DATASET_DIR:-}"        # 可选：本机目录（推荐已上传 HF 则留空）
 DATASET_REPO_ID="${DATASET_REPO_ID:-local/piper_joycon_v1}"
+PRETRAINED_PATH="${PRETRAINED_PATH:-lerobot/pi05_base}"
+PRETRAINED_SUBFOLDER="${PRETRAINED_SUBFOLDER:-}"  # 如 checkpoints/017500，从已备份 LoRA 续训！
+STEP_OFFSET="${STEP_OFFSET:-0}"                   # 续训里程碑编号偏移（如 17500 -> 020000）
+OPTIMIZER_LR="${OPTIMIZER_LR:-0}"                 # 0 = 使用 PI05Config 默认 lr
+WARMUP_STEPS="${WARMUP_STEPS:--1}"                # -1 = 使用默认 warmup
+DECAY_STEPS="${DECAY_STEPS:--1}"                  # -1 = 使用默认 decay_steps
+DECAY_LR="${DECAY_LR:-0}"                         # 0 = 使用默认 decay_lr
 JOB_NAME="${JOB_NAME:-piper_pi05_lora_v1}"
 STEPS="${STEPS:-20000}"
+SAVE_FREQ="${SAVE_FREQ:-2500}"
 BATCH_SIZE="${BATCH_SIZE:-0}"                     # 0 = 按显存自动选 (80G->32, 40G->16, 24G L4->8)
 LORA_R="${LORA_R:-0}"                             # 0 = 按显存自动选 (80G->64, <=40G->32)
 SKIP_QUANTILE_AUGMENT="${SKIP_QUANTILE_AUGMENT:-true}"
@@ -67,12 +75,32 @@ REMOTE_DATASET_ROOT="/content/datasets/piper_joycon_v1"
 
 PY_ARGS=(
   --dataset-repo-id "${DATASET_REPO_ID}"
+  --pretrained-path "${PRETRAINED_PATH}"
   --job-name "${JOB_NAME}"
   --steps "${STEPS}"
+  --save-freq "${SAVE_FREQ}"
   --batch-size "${BATCH_SIZE}"
   --lora-r "${LORA_R}"
   --export-archive "${REMOTE_ARCHIVE}"
 )
+if [[ -n "${PRETRAINED_SUBFOLDER}" ]]; then
+  PY_ARGS+=(--pretrained-subfolder "${PRETRAINED_SUBFOLDER}")
+fi
+if [[ "${STEP_OFFSET}" != "0" ]]; then
+  PY_ARGS+=(--step-offset "${STEP_OFFSET}")
+fi
+if [[ "${OPTIMIZER_LR}" != "0" ]]; then
+  PY_ARGS+=(--optimizer-lr "${OPTIMIZER_LR}")
+fi
+if [[ "${WARMUP_STEPS}" != "-1" ]]; then
+  PY_ARGS+=(--warmup-steps "${WARMUP_STEPS}")
+fi
+if [[ "${DECAY_STEPS}" != "-1" ]]; then
+  PY_ARGS+=(--decay-steps "${DECAY_STEPS}")
+fi
+if [[ "${DECAY_LR}" != "0" ]]; then
+  PY_ARGS+=(--decay-lr "${DECAY_LR}")
+fi
 if [[ -n "${LOCAL_DATASET_DIR}" ]]; then
   PY_ARGS+=(--dataset-root "${REMOTE_DATASET_ROOT}")
 fi

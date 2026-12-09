@@ -89,6 +89,7 @@ def start_checkpoint_backup_thread(
     push_to_hub_repo: str,
     hf_token: str,
     stop_event: threading.Event,
+    step_offset: int = 0,
 ) -> Optional[threading.Thread]:
     """Watch `output_dir/checkpoints/<step>/pretrained_model` and mirror each milestone LoRA to HF."""
     if not push_to_hub_repo or not hf_token:
@@ -112,7 +113,6 @@ def start_checkpoint_backup_thread(
                     if not step_dir.is_dir() or step_dir.name == "last" or step_dir.name in uploaded:
                         continue
                     model_dir = step_dir / "pretrained_model"
-                    # Wait until adapter/model weights and config exist and settle
                     has_weights = (
                         (model_dir / "adapter_model.safetensors").exists()
                         or (model_dir / "model.safetensors").exists()
@@ -120,17 +120,20 @@ def start_checkpoint_backup_thread(
                     if not (model_dir.exists() and has_weights and (model_dir / "config.json").exists()):
                         continue
                     time.sleep(5.0)
+                    remote_step = step_dir.name
+                    if step_offset > 0 and step_dir.name.isdigit():
+                        remote_step = f"{int(step_dir.name) + step_offset:06d}"
                     try:
                         api.upload_folder(
                             folder_path=str(model_dir),
                             repo_id=push_to_hub_repo,
-                            path_in_repo=f"checkpoints/{step_dir.name}",
+                            path_in_repo=f"checkpoints/{remote_step}",
                             repo_type="model",
-                            commit_message=f"Auto-backup milestone checkpoint {step_dir.name}",
+                            commit_message=f"Auto-backup milestone checkpoint {remote_step}",
                         )
                         uploaded.add(step_dir.name)
                         print(
-                            f"[HF Backup] Mirrored checkpoint {step_dir.name} -> {push_to_hub_repo}/checkpoints/{step_dir.name}",
+                            f"[HF Backup] Mirrored checkpoint {step_dir.name} -> {push_to_hub_repo}/checkpoints/{remote_step}",
                             flush=True,
                         )
                     except Exception as exc:
@@ -146,7 +149,13 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Colab LeRobot Native PyTorch pi05 Fine-Tuning Runner")
     p.add_argument("--dataset-repo-id", required=True, help="Dataset repo_id (HF repo or local/piper_joycon_v1)")
     p.add_argument("--dataset-root", type=str, default="", help="Optional local LeRobot v3.0 dataset dir inside Colab")
-    p.add_argument("--pretrained-path", default="lerobot/pi05_base", help="Base PyTorch pi05 weights")
+    p.add_argument("--pretrained-path", default="lerobot/pi05_base", help="Base PyTorch pi05 or existing PEFT adapter repo/dir")
+    p.add_argument("--pretrained-subfolder", default="", help="Optional HF subfolder (e.g. `checkpoints/017500`) to continue LoRA training")
+    p.add_argument("--step-offset", type=int, default=0, help="Step offset added when naming HF backup milestones (e.g. 17500 -> 020000)")
+    p.add_argument("--optimizer-lr", type=float, default=0.0, help="Optional override for --policy.optimizer_lr (0 = PI05Config default)")
+    p.add_argument("--warmup-steps", type=int, default=-1, help="Optional override for --policy.scheduler_warmup_steps (-1 = default)")
+    p.add_argument("--decay-steps", type=int, default=-1, help="Optional override for --policy.scheduler_decay_steps (-1 = default)")
+    p.add_argument("--decay-lr", type=float, default=0.0, help="Optional override for --policy.scheduler_decay_lr (0 = default)")
     p.add_argument("--job-name", default="piper_pi05_lora_v1")
     p.add_argument("--steps", type=int, default=20000, help="Optimization steps (20000 @ bs=32 ~= 5.9 epochs on 108k frames)")
     p.add_argument("--save-freq", type=int, default=2500)
@@ -227,6 +236,40 @@ def main() -> None:
         except Exception as exc:
             print(f"[Warn] HF auth/tag step note: {exc}", flush=True)
 
+    # 0.5 Materialize HF pretrained subfolder locally when continuing from a backed-up PEFT milestone (e.g. checkpoints/017500)
+    resolved_pretrained = args.pretrained_path
+    if args.pretrained_subfolder and not args.dry_run:
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        sub = args.pretrained_subfolder.strip("/")
+        print(f"[HF] Downloading existing adapter checkpoint {args.pretrained_path}/{sub}...", flush=True)
+        snap_root = snapshot_download(
+            repo_id=args.pretrained_path,
+            repo_type="model",
+            allow_patterns=[f"{sub}/*"],
+            token=hf_token or None,
+        )
+        local_ckpt = Path(snap_root) / sub
+        if not (local_ckpt / "config.json").is_file():
+            raise FileNotFoundError(f"Expected config.json in downloaded subfolder: {local_ckpt}")
+        resolved_pretrained = str(local_ckpt)
+        # Match LoRA rank & alpha from existing adapter_config.json to prevent rank mismatch across GPUs
+        adapter_cfg_path = local_ckpt / "adapter_config.json"
+        if adapter_cfg_path.is_file():
+            try:
+                acfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+                if "r" in acfg:
+                    lora_r = int(acfg["r"])
+                if "lora_alpha" in acfg:
+                    lora_alpha = int(acfg["lora_alpha"])
+                print(
+                    f"[HF] Matched existing adapter_config.json: r={lora_r}, lora_alpha={lora_alpha}",
+                    flush=True,
+                )
+            except Exception:
+                pass
+        print(f"[HF] Continuing LoRA training from local checkpoint: {resolved_pretrained}", flush=True)
+
     # 1. Persistent output directory (prefer mounted Google Drive if available)
     out_base = args.output_base_dir
     if not args.dry_run and not out_base.parent.exists():
@@ -274,7 +317,7 @@ def main() -> None:
         f"--dataset.repo_id={args.dataset_repo_id}",
         f"--dataset.video_backend={args.video_backend}",
         "--policy.type=pi05",
-        f"--policy.pretrained_path={args.pretrained_path}",
+        f"--policy.pretrained_path={resolved_pretrained}",
         f"--policy.n_action_steps={args.n_action_steps}",
         f"--policy.freeze_vision_encoder={'true' if args.freeze_vision_encoder else 'false'}",
         "--policy.gradient_checkpointing=true",
@@ -289,6 +332,14 @@ def main() -> None:
         f"--save_freq={args.save_freq}",
         "--seed=1000",
     ]
+    if args.optimizer_lr > 0:
+        train_cmd.append(f"--policy.optimizer_lr={args.optimizer_lr}")
+    if args.warmup_steps >= 0:
+        train_cmd.append(f"--policy.scheduler_warmup_steps={args.warmup_steps}")
+    if args.decay_steps >= 0:
+        train_cmd.append(f"--policy.scheduler_decay_steps={args.decay_steps}")
+    if args.decay_lr > 0:
+        train_cmd.append(f"--policy.scheduler_decay_lr={args.decay_lr}")
     if args.dataset_root:
         train_cmd.append(f"--dataset.root={args.dataset_root}")
     if use_lora:
@@ -315,6 +366,7 @@ def main() -> None:
             push_to_hub_repo=args.push_to_hub_repo,
             hf_token=hf_token,
             stop_event=stop_backup,
+            step_offset=args.step_offset,
         )
 
     try:
