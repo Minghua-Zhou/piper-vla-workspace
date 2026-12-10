@@ -1,0 +1,576 @@
+diff --git a/scripts/agx_arm_install_deps.sh b/scripts/agx_arm_install_deps.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/can_activate.sh b/scripts/can_activate.sh
+index 60cbb29..960f004 100644
+--- a/scripts/can_activate.sh
++++ b/scripts/can_activate.sh
+@@ -1,4 +1,6 @@
+ #!/bin/bash
++set -euo pipefail
++trap 'echo "Error: CAN activation failed at line $LINENO; interface is not confirmed usable." >&2' ERR
+ 
+ # The default CAN name can be set by the user via command-line parameters.
+ DEFAULT_CAN_NAME="${1:-can0}"
+@@ -7,34 +9,26 @@ DEFAULT_CAN_NAME="${1:-can0}"
+ DEFAULT_BITRATE="${2:-1000000}"
+ 
+ # USB hardware address (optional parameter)
+-USB_ADDRESS="${3}"
++USB_ADDRESS="${3:-}"
+ echo "-------------------START-----------------------"
+-# Check if ethtool is installed.
+-if ! dpkg -l | grep -q "ethtool"; then
+-    echo "Error: ethtool not detected in the system."
+-    echo "Please use the following command to install ethtool:"
+-    echo "sudo apt update && sudo apt install ethtool"
+-    exit 1
+-fi
+-
+-# Check if can-utils is installed.
+-if ! dpkg -l | grep -q "can-utils"; then
+-    echo "Error: can-utils not detected in the system."
+-    echo "Please use the following command to install ethtool:"
+-    echo "sudo apt update && sudo apt install can-utils"
+-    exit 1
+-fi
++for tool in ip ethtool candump; do
++    if ! command -v "$tool" >/dev/null; then
++        echo "Error: $tool not found. Install iproute2, ethtool and can-utils."
++        exit 1
++    fi
++done
+ 
+ echo "Both ethtool and can-utils are installed."
+ 
+-# Retrieve the number of CAN modules in the current system.
+-CURRENT_CAN_COUNT=$(ip link show type can | grep -c "link/can")
++# Fail on netlink/permission errors instead of misreporting a missing device.
++CAN_INTERFACES=$(ip -br link show type can)
++CURRENT_CAN_COUNT=$(printf '%s\n' "$CAN_INTERFACES" | awk 'NF {n++} END {print n+0}')
+ 
+ # Verify if the number of CAN modules in the current system matches the expected value.
+ if [ "$CURRENT_CAN_COUNT" -ne "1" ]; then
+     if [ -z "$USB_ADDRESS" ]; then
+         # Iterate through all CAN interfaces.
+-        for iface in $(ip -br link show type can | awk '{print $1}'); do
++        for iface in $(printf '%s\n' "$CAN_INTERFACES" | awk '{print $1}'); do
+             # Use ethtool to retrieve bus-info.
+             BUS_INFO=$(sudo ethtool -i "$iface" | grep "bus-info" | awk '{print $2}')
+             
+@@ -65,7 +59,7 @@ if [ -n "$USB_ADDRESS" ]; then
+     
+     # Use ethtool to find the CAN interface corresponding to the USB hardware address.
+     INTERFACE_NAME=""
+-    for iface in $(ip -br link show type can | awk '{print $1}'); do
++    for iface in $(printf '%s\n' "$CAN_INTERFACES" | awk '{print $1}'); do
+         BUS_INFO=$(sudo ethtool -i "$iface" | grep "bus-info" | awk '{print $2}')
+         if [ "$BUS_INFO" = "$USB_ADDRESS" ]; then
+             INTERFACE_NAME="$iface"
+@@ -81,7 +75,7 @@ if [ -n "$USB_ADDRESS" ]; then
+     fi
+ else
+     # Retrieve the unique CAN interface.
+-    INTERFACE_NAME=$(ip -br link show type can | awk '{print $1}')
++    INTERFACE_NAME=$(printf '%s\n' "$CAN_INTERFACES" | awk '{print $1}')
+     
+     # Check if the interface name has been retrieved.
+     if [ -z "$INTERFACE_NAME" ]; then
+@@ -92,13 +86,20 @@ else
+     echo "Expected to configure a single CAN module, detected interface $INTERFACE_NAME with corresponding USB address $BUS_INFO."
+ fi
+ 
+-# Check if the current interface is already activated.
+-IS_LINK_UP=$(ip link show "$INTERFACE_NAME" | grep -q "UP" && echo "yes" || echo "no")
+-
+-# Retrieve the bitrate of the current interface.
+-CURRENT_BITRATE=$(ip -details link show "$INTERFACE_NAME" | grep -oP 'bitrate \K\d+')
++# Administrative UP does not mean the CAN controller is usable: BUS-OFF
++# interfaces can retain UP. Read the CAN state, bitrate and test modes too.
++LINK_DETAILS=$(ip -details link show "$INTERFACE_NAME")
++LINK_FLAGS=$(printf '%s\n' "$LINK_DETAILS" | sed -n '1s/.*<\([^>]*\)>.*/\1/p')
++IS_LINK_UP=no
++case ",$LINK_FLAGS," in *,UP,*) IS_LINK_UP=yes ;; esac
++CAN_STATE=$(printf '%s\n' "$LINK_DETAILS" | awk '$1 == "can" {for (i=1; i<NF; i++) if ($i == "state") {print $(i+1); exit}}')
++CURRENT_BITRATE=$(printf '%s\n' "$LINK_DETAILS" | awk '{for (i=1; i<NF; i++) if ($i == "bitrate") {print $(i+1); exit}}')
++TEST_MODE=no
++if printf '%s\n' "$LINK_DETAILS" | grep -Eq 'can <[^>]*(LISTEN-ONLY|LOOPBACK)'; then
++    TEST_MODE=yes
++fi
+ 
+-if [ "$IS_LINK_UP" = "yes" ] && [ "$CURRENT_BITRATE" -eq "$DEFAULT_BITRATE" ]; then
++if [ "$IS_LINK_UP" = yes ] && [ "$CURRENT_BITRATE" = "$DEFAULT_BITRATE" ] && [ "$CAN_STATE" = ERROR-ACTIVE ] && [ "$TEST_MODE" = no ]; then
+     echo "Interface $INTERFACE_NAME is already activated with a bitrate of $DEFAULT_BITRATE."
+     
+     # Check if the interface name matches the default name.
+@@ -112,16 +113,11 @@ if [ "$IS_LINK_UP" = "yes" ] && [ "$CURRENT_BITRATE" -eq "$DEFAULT_BITRATE" ]; t
+         echo "The interface name is already $DEFAULT_CAN_NAME."
+     fi
+ else
+-    # If the interface is not activated or the bitrate is different, configure it.
+-    if [ "$IS_LINK_UP" = "yes" ]; then
+-        echo "Interface $INTERFACE_NAME is already activated, but the bitrate is $CURRENT_BITRATE, which does not match the set value of $DEFAULT_BITRATE."
+-    else
+-        echo "Interface $INTERFACE_NAME is not activated or bitrate is not set."
+-    fi
++    echo "Reinitializing $INTERFACE_NAME: UP=$IS_LINK_UP, CAN=${CAN_STATE:-unknown}, bitrate=${CURRENT_BITRATE:-unset}, test-mode=$TEST_MODE."
+     
+     # Set the interface bitrate and activate it.
+     sudo ip link set "$INTERFACE_NAME" down
+-    sudo ip link set "$INTERFACE_NAME" type can bitrate $DEFAULT_BITRATE
++    sudo ip link set "$INTERFACE_NAME" type can bitrate "$DEFAULT_BITRATE" listen-only off loopback off
+     sudo ip link set "$INTERFACE_NAME" up
+     echo "Interface $INTERFACE_NAME has been reset to bitrate $DEFAULT_BITRATE and activated."
+     
+@@ -135,4 +131,12 @@ else
+     fi
+ fi
+ 
++FINAL_DETAILS=$(ip -details -statistics link show "$DEFAULT_CAN_NAME")
++printf '%s\n' "$FINAL_DETAILS"
++FINAL_STATE=$(printf '%s\n' "$FINAL_DETAILS" | awk '$1 == "can" {for (i=1; i<NF; i++) if ($i == "state") {print $(i+1); exit}}')
++if [ "$FINAL_STATE" != ERROR-ACTIVE ]; then
++    echo "Error: CAN state is ${FINAL_STATE:-unknown}; activation did not establish a usable controller."
++    exit 1
++fi
++echo "Controller started. This alone does not prove communication with the arm; verify received frames and error counters."
+ echo "-------------------OVER------------------------"
+diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
+index 0dbcb1f..6063bd5 100644
+--- a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
++++ b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
+@@ -18,7 +18,7 @@ from rclpy.node import Node
+ from sensor_msgs.msg import JointState
+ from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+ from builtin_interfaces.msg import Time
+-from std_srvs.srv import SetBool, Empty
++from std_srvs.srv import SetBool, Empty, Trigger
+ from geometry_msgs.msg import Pose, PoseStamped, PoseArray
+ from scipy.spatial.transform import Rotation as R
+ 
+@@ -399,6 +399,8 @@ class AgxArmRosNode(Node):
+         self.create_service(SetBool, "control_enable", self._control_gate_callback)
+         self.create_service(Empty, "move_home", self._move_home_callback)
+         self.create_service(Empty, "emergency_stop", self._emergency_stop_callback)
++        if self.is_piper:
++            self.create_service(Trigger, "switch_can_mode", self._switch_can_mode)
+         if not self.is_switch_seamlessly:
+             self.create_service(Empty, "exit_teach_mode", self._exit_teach_mode_callback)
+ 
+@@ -1194,6 +1196,75 @@ class AgxArmRosNode(Node):
+             self.get_logger().error(f"Emergency stop failed: {e}")
+         return response
+ 
++    def _switch_can_mode(self, request, response):
++        """End stationary drag recording and select CAN without a position command."""
++        from pyAgxArm.protocols.can_protocol.msgs.piper.default.transmit.arm_motion_ctrl import ArmMsgMotionCtrl
++
++        def feedback():
++            status = self.agx_arm.get_arm_status()
++            joints = self.agx_arm.get_joint_angles()
++            now = time.time()
++            if any(row is None or not 0 <= now - row.timestamp <= .25 for row in (status, joints)):
++                raise RuntimeError("机械臂状态或关节反馈已过期")
++            angles = list(joints.msg)
++            if len(angles) != 6 or not all(math.isfinite(q) for q in angles):
++                raise RuntimeError("关节反馈不完整")
++            arm = status.msg
++            if (arm.err_code or arm.ctrl_mode not in (0, 1, 2)
++                    or arm.teach_status not in (0, 1, 2, 6)
++                    or arm.arm_status not in (0, 11)):
++                raise RuntimeError(f"不允许接管：ctrl_mode={arm.ctrl_mode}, teach_status={arm.teach_status}, "
++                                   f"arm_status={arm.arm_status}, err_code={arm.err_code}")
++            return arm, status.timestamp, joints.timestamp, angles
++
++        try:
++            for topic in ("joint_states", "move_j", "move_js", "move_p", "move_l", "move_c", "move_mit", "move_cpv"):
++                if self.count_publishers("control/" + topic):
++                    raise RuntimeError(f"control/{topic} 有活动发布者，请先退出遥操作或轨迹控制")
++            arm, stamp, joint_stamp, initial = feedback()
++
++            def stationary_feedback():
++                sample = feedback()
++                if any(abs(a-b) > math.radians(.05) for a, b in zip(initial, sample[3])):
++                    raise RuntimeError("检测到关节移动，请松开示教操作并停稳")
++                return sample
++
++            until = time.monotonic() + .3
++            while time.monotonic() < until:
++                time.sleep(.02)
++                arm, stamp, latest_joint, _ = stationary_feedback()
++            if latest_joint <= joint_stamp:
++                raise RuntimeError("没有收到新的关节反馈")
++            self.control_enabled = False
++
++            def await_status(after, predicate):
++                end = time.monotonic() + 2.
++                while time.monotonic() < end:
++                    current, ts, _, _ = stationary_feedback()
++                    if ts > after and predicate(current):
++                        return current, ts
++                    time.sleep(.02)
++                raise RuntimeError(f"反馈未确认：ctrl_mode={current.ctrl_mode}, "
++                                   f"teach_status={current.teach_status}, arm_status={current.arm_status}")
++
++            def teach_ended(current):
++                return current.teach_status in (0, 2, 6) and current.arm_status == 0
++
++            if arm.teach_status == 1 or arm.arm_status == 11:
++                self.agx_arm._send_msg(ArmMsgMotionCtrl(grag_teach_ctrl=2))
++                arm, stamp = await_status(stamp, teach_ended)
++            self.agx_arm.set_motion_mode("j")
++            sent_at = time.time()
++            self.get_logger().info("已发送 CAN 关节控制模式请求，等待新的机械臂反馈")
++            arm, stamp = await_status(sent_at, lambda current: current.ctrl_mode == 1 and teach_ended(current))
++            self.is_mit_mode = False
++            response.success = True
++            response.message = f"已确认 ctrl_mode=1，teach_status={arm.teach_status}；控制门已关闭"
++        except Exception as exc:
++            response.success = False
++            response.message = str(exc)
++        return response
++
+     def _exit_teach_mode_callback(self, request, response):
+         try:
+             arm_status = self.agx_arm.get_arm_status()
+diff --git a/scripts/check_piper_adapter.sh b/scripts/check_piper_adapter.sh
+new file mode 100644
+index 0000000..25e1155
+--- /dev/null
++++ b/scripts/check_piper_adapter.sh
+@@ -0,0 +1,50 @@
++#!/bin/bash
++# Hardware loopback followed by one firmware query at 1 Mbps / sample point 0.875.
++# Keep robot control programs stopped. No enable, mode-switch or motion frames.
++set -euo pipefail
++IFACE="${1:-can0}"
++[[ "$IFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || exit 2
++[[ "$(cat "/sys/class/net/$IFACE/type")" == 280 ]] || { echo "Not a CAN interface: $IFACE"; exit 1; }
++SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++CONTROLLERS=$(ps -eo pid=,comm=,args= | awk '$2 !~ /awk/ && /agx_arm_ctrl_single|piper_single_ctrl|piper_ctrl_node/ {print}')
++if [[ -n "$CONTROLLERS" ]]; then
++    printf 'Stop arm controllers first:\n%s\n' "$CONTROLLERS"
++    exit 1
++fi
++sudo -v
++KEEP_UP=no
++cleanup() {
++    if [[ "$KEEP_UP" != yes ]]; then
++        sudo ip link set dev "$IFACE" down
++        sudo ip link set dev "$IFACE" type can bitrate 1000000 sample-point 0.750 loopback off listen-only off
++        echo "Interface left DOWN in normal mode; no pending transmit retries."
++    fi
++}
++trap cleanup EXIT
++
++echo "1/2: Adapter hardware loopback (only the firmware-query test frame)."
++sudo ip link set dev "$IFACE" down
++sudo ip link set dev "$IFACE" type can bitrate 1000000 loopback on listen-only off restart-ms 0
++sudo ip link set dev "$IFACE" up
++SELFTEST_STATUS=0
++/usr/bin/python3 "$SCRIPT_DIR/probe_piper_can.py" "$IFACE" --selftest || SELFTEST_STATUS=$?
++if [[ "$SELFTEST_STATUS" != 0 ]]; then
++    if [[ "$SELFTEST_STATUS" == 2 ]]; then
++        echo "Self-test could not send a frame; no conclusion about adapter hardware. Inspect the send/setup error."
++    else
++        echo "Hardware loopback did not return the test frame. Check adapter/firmware/driver before the arm-side bus."
++    fi
++    exit "$SELFTEST_STATUS"
++fi
++
++echo "2/2: Normal bus, 1 Mbps, sample point 0.875, one firmware query."
++sudo ip link set dev "$IFACE" down
++sudo ip link set dev "$IFACE" type can bitrate 1000000 sample-point 0.875 loopback off listen-only off restart-ms 0
++sudo ip link set dev "$IFACE" up
++if /usr/bin/python3 "$SCRIPT_DIR/probe_piper_can.py" "$IFACE"; then
++    KEEP_UP=yes
++    echo "Firmware reply received. The working 1 Mbps / 0.875 configuration remains active."
++else
++    echo "No healthy firmware reply at 0.875. Inspect saved ACK/error results; the cause is not established as a ROS problem."
++    exit 1
++fi
+diff --git a/scripts/diagnose_piper_can.sh b/scripts/diagnose_piper_can.sh
+new file mode 100644
+index 0000000..2259e7c
+--- /dev/null
++++ b/scripts/diagnose_piper_can.sh
+@@ -0,0 +1,133 @@
++#!/bin/bash
++# Run in the host terminal, with robot control programs stopped.
++# Does not send application CAN frames, enable motors or change arm mode.
++set -euo pipefail
++
++IFACE="${1:-can0}"
++SECONDS_TO_CAPTURE="${2:-10}"
++if [[ ! "$IFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || [[ ! "$SECONDS_TO_CAPTURE" =~ ^[0-9]+$ ]] || (( SECONDS_TO_CAPTURE < 1 || SECONDS_TO_CAPTURE > 60 )); then
++    echo "Usage: bash diagnose_piper_can.sh [can0] [capture seconds: 1..60]" >&2
++    exit 2
++fi
++for tool in ip candump timeout python3 sudo; do
++    command -v "$tool" >/dev/null || { echo "Missing command: $tool" >&2; exit 1; }
++done
++
++SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++REPORT_ROOT=$(cd -- "$SCRIPT_DIR/../../../../" && pwd)/can-diagnostics
++mkdir -p "$REPORT_ROOT"
++REPORT=$(mktemp -d "$REPORT_ROOT/$(date +%Y%m%d-%H%M%S)-XXXXXX")
++exec > >(tee "$REPORT/summary.txt") 2>&1
++trap 'echo "Diagnostic stopped at line $LINENO. Logs: $REPORT"' ERR
++echo "Logs: $REPORT"
++echo "Time: $(date --iso-8601=seconds)"
++uname -sr
++echo "This test resets the PC CAN interface to 1 Mbps and captures incoming frames."
++echo "Stop all arm-control/SDK programs first. No application frames will be sent."
++
++# Netlink errors must stop the test, rather than looking like a missing device.
++if ! ip -details -statistics link show dev "$IFACE" > "$REPORT/original.txt" 2>&1; then
++    cat "$REPORT/original.txt"
++    echo "Cannot access $IFACE. Run this script in the host terminal; check that the adapter appears in ip link."
++    exit 1
++fi
++cat "$REPORT/original.txt"
++if [[ "$(cat "/sys/class/net/$IFACE/type")" != 280 ]]; then
++    echo "Refusing to reset $IFACE: it is not a CAN interface."
++    exit 1
++fi
++CONTROLLERS=$(ps -eo pid=,comm=,args= | awk '$2 !~ /awk/ && /agx_arm_ctrl_single|piper_single_ctrl|piper_ctrl_node/ {print}')
++if [[ -n "$CONTROLLERS" ]]; then
++    echo "Stop these arm driver processes in their terminals, then run this test again:"
++    printf '%s\n' "$CONTROLLERS"
++    exit 1
++fi
++if command -v ethtool >/dev/null; then
++    ethtool -i "$IFACE" || true
++fi
++
++# Reset once; disable automatic restart so repeated BUS-OFF is not hidden.
++sudo ip link set dev "$IFACE" down
++sudo ip link set dev "$IFACE" type can bitrate 1000000 listen-only off loopback off restart-ms 0
++if ! sudo ip link set dev "$IFACE" type can berr-reporting on; then
++    echo "Adapter does not support detailed bus-error reporting; state changes will still be captured."
++fi
++sudo ip link set dev "$IFACE" up
++ip -details -statistics link show dev "$IFACE" | tee "$REPORT/before.txt"
++ip -json -details -statistics link show dev "$IFACE" > "$REPORT/before.json"
++
++echo "Capturing $SECONDS_TO_CAPTURE seconds (normal receive mode, controller ACK enabled)..."
++CAPTURE_STATUS=0
++timeout --signal=INT "${SECONDS_TO_CAPTURE}s" candump -L "$IFACE,0:0,#FFFFFFFF" > "$REPORT/frames.log" 2> "$REPORT/candump.stderr" || CAPTURE_STATUS=$?
++cat "$REPORT/candump.stderr"
++if [[ "$CAPTURE_STATUS" != 0 && "$CAPTURE_STATUS" != 124 ]]; then
++    echo "candump failed with exit code $CAPTURE_STATUS. Logs: $REPORT"
++    exit 1
++fi
++ip -details -statistics link show dev "$IFACE" | tee "$REPORT/after.txt"
++ip -json -details -statistics link show dev "$IFACE" > "$REPORT/after.json"
++
++/usr/bin/python3 - "$REPORT" <<'PY'
++import collections
++import json
++import pathlib
++import re
++import sys
++
++report = pathlib.Path(sys.argv[1])
++ids = collections.Counter()
++errors = collections.Counter()
++samples = []
++for line in (report / 'frames.log').open():
++    match = re.search(r'\)\s+\S+\s+([0-9a-fA-F]+)#([0-9a-fA-F]*)', line)
++    if not match:
++        continue
++    can_id = int(match[1], 16)
++    if can_id & 0x20000000:
++        for flag, name in [(0x04, 'controller'), (0x08, 'bit/form/stuff'),
++                           (0x20, 'ACK missing'), (0x40, 'BUS-OFF'),
++                           (0x80, 'bus error'), (0x100, 'restarted')]:
++            if can_id & flag:
++                errors[name] += 1
++    else:
++        ids[f'{can_id:X}'] += 1
++        if len(samples) < 8:
++            samples.append(line.rstrip())
++
++before = json.loads((report / 'before.json').read_text())[0]
++after = json.loads((report / 'after.json').read_text())[0]
++def can_state(snapshot):
++    return snapshot.get('linkinfo', {}).get('info_data', {}).get('state', 'unknown')
++def counters(value, prefix=''):
++    result = {}
++    if isinstance(value, dict):
++        for key, item in value.items():
++            path = f'{prefix}.{key}' if prefix else key
++            if isinstance(item, dict):
++                result.update(counters(item, path))
++            elif isinstance(item, (int, float)) and any(part in path for part in ('stats', 'xstats', 'berr_counter')):
++                result[path] = item
++    return result
++
++print('\n--- Capture summary ---')
++print(f'CAN state: {can_state(before)} -> {can_state(after)}')
++print(f'Incoming data frames: {sum(ids.values())}; IDs: {dict(ids)}')
++print(f'Error frames: {dict(errors)}')
++old = counters(before)
++for key, value in counters(after).items():
++    delta = value - old.get(key, value)
++    if delta:
++        print(f'{key}: {old.get(key)} -> {value} (delta {delta:+})')
++for line in samples:
++    print(line)
++if can_state(after) != 'ERROR-ACTIVE' or errors:
++    print('CAN errors remain after interface reset. Keep arm control stopped; inspect error frames and counter changes.')
++elif not ids:
++    print('No incoming data. ERROR-ACTIVE alone does not confirm connectivity; power, adapter/bus and feedback mode still need investigation.')
++else:
++    print('Incoming frames observed. Check that Piper feedback IDs are present; transmit/firmware query has not been tested.')
++print(f'Logs: {report}')
++PY
++
++echo "Test finished. The interface remains at 1 Mbps with automatic restart disabled."
++echo "Reply with the summary, or just say the test is finished so these local logs can be inspected."
+diff --git a/scripts/probe_piper_can.py b/scripts/probe_piper_can.py
+new file mode 100644
+index 0000000..e9c4649
+--- /dev/null
++++ b/scripts/probe_piper_can.py
+@@ -0,0 +1,140 @@
++#!/usr/bin/env python3
++"""Send one documented firmware query, with local echo disabled. No motion commands."""
++import argparse
++import collections
++import datetime
++import json
++from pathlib import Path
++import re
++import socket
++import struct
++import subprocess
++import time
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('interface', nargs='?', default='can0')
++    parser.add_argument('--selftest', action='store_true', help='Require hardware loopback; verify a received copy with local echo disabled.')
++    args = parser.parse_args()
++    root = Path(__file__).resolve().parents[4] / 'can-diagnostics'
++    report = root / (datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-query')
++    report.mkdir(parents=True)
++    with (report / 'summary.txt').open('w', buffering=1) as summary:
++        def log(message):
++            print(message, flush=True)
++            summary.write(str(message) + '\n')
++
++        def snapshot(label):
++            result = subprocess.run(['ip', '-json', '-details', '-statistics', 'link', 'show', 'dev', args.interface],
++                                    capture_output=True, text=True, check=True)
++            (report / (label + '.json')).write_text(result.stdout)
++            text = subprocess.run(['ip', '-details', '-statistics', 'link', 'show', 'dev', args.interface],
++                                  capture_output=True, text=True, check=True).stdout
++            (report / (label + '.txt')).write_text(text)
++            log(text.rstrip())
++            return json.loads(result.stdout)[0]
++
++        log(f'Logs: {report}')
++        log('Only one firmware query (4AF#01) will be queued; no motor enable or motion commands.')
++        before = snapshot('before')
++        info = before['linkinfo']['info_data']
++        if before['linkinfo']['info_kind'] != 'can' or 'UP' not in before['flags']:
++            raise RuntimeError('Interface must be a started CAN interface; run diagnose_piper_can.sh first.')
++        if info.get('state') not in {'ERROR-ACTIVE', 'ERROR-WARNING', 'ERROR-PASSIVE'} or info.get('bittiming', {}).get('bitrate') != 1000000:
++            log('Cannot probe a stopped/BUS-OFF controller or a bitrate other than 1 Mbps. Reset the adapter first.')
++            return 2
++        modes = info.get('ctrlmode', [])
++        mode_names = {mode if isinstance(mode, str) else mode.get('name', '') for mode in modes}
++        if args.selftest and 'LOOPBACK' not in mode_names:
++            raise RuntimeError('Self-test requires hardware LOOPBACK mode.')
++        if not args.selftest and mode_names & {'LOOPBACK', 'LISTEN-ONLY', 'PRESUME-ACK'}:
++            raise RuntimeError('Test/forced-ACK modes must be off.')
++
++        ids = collections.Counter()
++        errors = collections.Counter()
++        firmware = bytearray()
++        loopback_received = False
++        send_failed = False
++        with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus, (report / 'frames.log').open('w') as frames:
++            # Do not mistake our request's local echo for a reply.
++            bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_LOOPBACK, 0)
++            # Linux uapi linux/can/raw.h defines this as 2; CPython omits it
++            # on some Ubuntu builds even though the kernel supports it.
++            bus.setsockopt(socket.SOL_CAN_RAW, getattr(socket, 'CAN_RAW_ERR_FILTER', 2), struct.pack('=I', 0x1FFFFFFF))
++            bus.settimeout(0.2)
++            bus.bind((args.interface,))
++            # Matches pyAgxArm default parser.encode_4AF_req_firmware: DLC=1, data=01.
++            request = struct.pack('=IB3x8s', 0x4AF, 1, b'\x01')
++            try:
++                bus.send(request)
++                log('Firmware request queued. Socket send success alone does not confirm CAN transmission.')
++            except OSError as exc:
++                log(f'Send failed: {exc}')
++                send_failed = True
++            deadline = time.monotonic() + (0 if send_failed else 4)
++            while time.monotonic() < deadline:
++                try:
++                    raw = bus.recv(16)
++                except socket.timeout:
++                    continue
++                except OSError as exc:
++                    log(f'Receive failed: {exc}')
++                    break
++                can_id, length, data = struct.unpack('=IB3x8s', raw)
++                data = data[:length]
++                frames.write(f'({time.time():.6f}) {args.interface} {can_id:08X}#{data.hex().upper()}\n')
++                if can_id & 0x20000000:
++                    for flag, name in [(4, 'controller'), (8, 'bit/form/stuff'), (32, 'ACK missing'),
++                                       (64, 'BUS-OFF'), (128, 'bus error'), (256, 'restarted')]:
++                        if can_id & flag:
++                            errors[name] += 1
++                else:
++                    ids[f'{can_id & 0x1FFFFFFF:X}'] += 1
++                    if can_id == 0x4AF:
++                        if args.selftest and data == b'\x01':
++                            loopback_received = True
++                        elif not args.selftest and len(data) == 8 and data != b'\x01' + b'\x00' * 7:
++                            firmware.extend(data)
++
++        after = snapshot('after')
++        tx_delta = after['stats64']['tx']['packets'] - before['stats64']['tx']['packets']
++        rx_delta = after['stats64']['rx']['packets'] - before['stats64']['rx']['packets']
++        state = after['linkinfo']['info_data']['state']
++        log(f'CAN state: {info["state"]} -> {state}')
++        # candleLight can report a TX echo before a successful bus transmission.
++        # Never infer peer ACK from the TX packet counter alone.
++        log(f'TX packet counter delta: {tx_delta}; RX delta: {rx_delta}')
++        log(f'Received IDs (local echo disabled): {dict(ids)}; errors: {dict(errors)}')
++        firmware_text = firmware.decode('ascii', errors='replace')
++        firmware_valid = bool(re.search(r'(?:S-)?V\d+\.\d+(?:-\d+)?', firmware_text))
++        if firmware:
++            log(f'Firmware reply bytes: {firmware_text}')
++        if send_failed:
++            log('The test frame was not queued. This test cannot determine adapter hardware health.')
++        elif args.selftest:
++            log(f'Hardware loopback received (local echo disabled): {loopback_received}')
++            log('Loopback checks the USB/driver/CAN controller path; it does not test the external transceiver or wiring.')
++        elif errors or state != 'ERROR-ACTIVE':
++            log('CAN errors occurred. ACK errors mean no peer acknowledgement; investigate bit timing, transceiver/bus and the powered peer before ROS/firmware parsing.')
++        elif tx_delta <= 0:
++            log('No TX completion reported. The request did not complete successfully on the CAN bus; investigate peer ACK, bit timing and transceiver/bus, before ROS or firmware parsing.')
++        elif not firmware_valid:
++            log('No valid firmware version received. A TX packet counter increase alone does not prove peer ACK; inspect received frames, errors and arm firmware/mode.')
++        else:
++            log('Firmware query received a reply. The host-to-arm communication path works for this query.')
++        if tx_delta <= 0 or state != 'ERROR-ACTIVE':
++            log('Stopping the PC CAN interface to cancel any pending hardware retries; diagnostic snapshots are saved above.')
++            subprocess.run(['sudo', 'ip', 'link', 'set', 'dev', args.interface, 'down'], check=True)
++        log(f'Logs: {report}')
++        if send_failed:
++            return 2
++        # A real internal RX proves the controller path even if this firmware
++        # keeps an older warning state; it does not validate the external bus.
++        if args.selftest:
++            return 0 if loopback_received else 1
++        return 0 if firmware_valid and state == 'ERROR-ACTIVE' and not errors else 1
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())

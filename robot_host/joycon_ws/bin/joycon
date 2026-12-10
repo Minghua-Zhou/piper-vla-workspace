@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# CLI defaults come first; user arguments come last and override them.
+set -euo pipefail
+JOYCON_ENTRY_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${JOYCON_WS_ROOT:-}" != "$JOYCON_ENTRY_ROOT" ]]; then
+    source "$JOYCON_ENTRY_ROOT/config/defaults.bash"
+fi
+case "${0##*/}" in
+    joydriver) set -- driver "$@" ;;
+    joyprepare) set -- prepare "$@" ;;
+    joyhome) set -- home "$@" ;;
+    joystatus) set -- status "$@" ;;
+    joyrun) set -- run "$@" ;;
+    joyrecord) set -- record "$@" ;;
+    joyhelp) set -- help "$@" ;;
+    joydoc) set -- doc "$@" ;;
+esac
+JOYCON_SUBCOMMAND="${1:-help}"
+if (( $# )); then shift; fi
+JOYCON_START=/home/minghuaz/pan1/agx_arm_ws/src/piper_joycon/scripts/start.sh
+case "$JOYCON_SUBCOMMAND" in
+    help|-h|--help)
+        cat <<'JOYCON_HELP'
+Joy-Con → PiPER 操作工作空间
+
+  joycon driver                         新启动驱动默认 25%，可用 --speed-percent 覆盖；不自动使能
+  joycon status                         只读关节/故障状态
+  joycon prepare --execute              使能并保持当前位置，不回零
+  joycon mode                           查看模式；init 和 record 执行前自动切回 CAN
+  joycon init --execute                 随机六轴姿态与夹爪开度；可用 --seed 指定随机种子
+  joycon home --execute                 缓慢回到六轴 0 rad，夹爪保持；需先退出遥操作
+  joycon run --execute [参数]            按住 ZR，同时摇杆平移与体感；不传 --execute 则仅预览
+  joycon record --execute --task 'pick up the cube'   遥操作并同步采集
+  joycon episode start --task 'pick up the cube'     compact：开始一条示范（在另一终端）
+  joycon episode stop [--result success|failure] [--label regrasp]   保存并退出；默认 success，标注可选
+  joycon episode discard                 compact：丢弃本次示范并退出
+  joycon episode clean [编号 ...]         离线批量清洗，默认处理当前集合待清洗的示范
+  joycon episode list                    查看已保存示范的编号、帧数、时长、任务和结果
+  joycon episode delete 编号 [--apply]    预览或删除原始示范及对应会话的裁剪版（含深度）；只备份被删的原始示范
+  joycon episode status                  compact：查看保存/等待状态
+  joycon monitor --seconds 10            仅读取手柄，不控制机械臂
+  joycon doctor                         只读环境入口
+  joycon doc                            打开中文操作手册与参数填空页面
+  joycon config                         显示默认参数文件
+  joycon desktop                        创建桌面操作手册入口
+
+启动参数（覆盖 config/defaults.bash）：
+  --speed / -s 2                速率倍率 0.25..10
+  --orientation-gain 1          默认角度 1:1，不放大；与 --speed 不同
+  --joint-margin-deg 1          关节限位内留量 0.1..5 度
+  --translation-frame hand      默认 hand 在 ZR 时配对，随手柄相对转动；base 为固定基座方向
+  --hand-reference arm          ZR 初始前向：arm 机械臂向外（默认）/ tool 夹爪指向
+  --translation-attitude free   默认纯平移不保持倾角；hold 为严格保持朝向
+  --gripper-open 0.07           张开宽度，米，0.005..0.1
+  --seconds 0                   0 持续运行，正数自动结束
+  --input-timeout 30            连续断报故障超时 0.5..60 秒；150ms 后先保持，恢复居中后继续
+  --device /dev/hidrawN         可选指定右 Joy-Con
+  --tcp-offset 0 0 0.1425       工具模型偏移，米
+
+回零参数（仅用于 home）：
+  --speed-deg-s 3               关节速度上限 0.25..15 度/秒
+  --timeout 90                  运动阶段超时 5..600 秒
+  不带 --execute 只显示当前姿态和回零目标；不修改编码器零位。
+
+采集参数：
+  --save-dir /完整/日志目录     运行日志/旧 Bag 会话根目录；compact 数据看 --dataset
+  --task 'pick up the cube'         必填，可在默认参数文件中填写
+  --record-format compact       默认：双 RGB 视频数据集；旧 mcap/aligned 等仍可显式选择
+  --dataset /完整/数据集目录    连续 episode 追加同一个集合
+  --dataset-format v3.0         Hugging Face LeRobot v3.0
+  --repo-id local/piper_pi05_capture 同一数据集保持一致
+  --fps 15 --crf 20            采样频率和 H.264 质量
+  --video-preset veryfast       H.264 编码预设
+  --manual-episodes             默认：解锁后 episode start，stop 保存或 discard 丢弃并结束本次遥操作
+  --image-mode image            仅旧导出形式；compact 固定为双 RGB 视频
+  --episode-id 会话名           默认按年月日时分命名，如 202611301945；可自定义
+  --start-cameras               自动启动缺少的相机
+  --no-start-cameras            不自动启动相机（工作空间扩展参数）
+  --no-camera-preview           关闭双 RGB 窗口
+  --camera-preview              开启双 RGB 窗口（工作空间扩展参数）
+
+按键：ZR+摇杆 XY 与体感同时；X/B 固定基座 X 前进/后退，解锁后无需 ZR。
+A 单击切换开合；SL/SR 单独转 J6；HOME 紧急停止；episode stop 正常保存。
+短命令：joydriver / joystatus / joyprepare / joyhome / joyrun / joyrecord / joyhelp / joydoc
+例：joyrun --execute -s 3 --orientation-gain 1
+例：joyrecord --execute --task 'put the green block into the brown container' --dataset /home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture
+例：joycon episode start --task 'put the green block into the brown container'
+自定义 --dataset 时，record 与所有 episode 命令传同一路径。stop/discard 完成本次示范并退出遥操作。
+
+source 只加载环境并创建桌面文档入口，不启动驱动或机械臂。
+JOYCON_HELP
+        exit 0 ;;
+    driver)
+        PIPER_DRIVER_DEFAULT_SPEED=25 exec bash /home/minghuaz/pan1/piper_tools/start_driver.sh "$@" ;;
+    doc)
+        exec xdg-open "$JOYCON_ENTRY_ROOT/docs/PiPER机器人宿主机工程说明.html" ;;
+    desktop)
+        exec bash "$JOYCON_ENTRY_ROOT/scripts/install_desktop_doc.sh" "$@" ;;
+    config)
+        printf '默认参数文件：%s\n修改后重新 source 工作空间。\n\n' "$JOYCON_ENTRY_ROOT/config/defaults.bash"
+        cat "$JOYCON_ENTRY_ROOT/config/defaults.bash"
+        exit 0 ;;
+    episode)
+        if [[ "${1:-}" == clean ]]; then
+            shift
+            package_root=/home/minghuaz/pan1/agx_arm_ws
+            source "$package_root/src/piper_capture/scripts/env.sh"
+            export PYTHONNOUSERSITE=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
+            exec "$package_root/.venv-lerobot-v3/bin/python" -m piper_capture.pi05_batch_quality \
+                --dataset "${JOYCON_DATASET:-/home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture}" "$@"
+        fi
+        if [[ "${1:-}" == list || "${1:-}" == delete ]]; then
+            package_root=/home/minghuaz/pan1/agx_arm_ws
+            export PYTHONPATH="$package_root/src/piper_capture${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTHONNOUSERSITE=1
+            exec "$package_root/.venv-lerobot-v3/bin/python" -m piper_capture.episode_manage \
+                --dataset "${JOYCON_DATASET:-/home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture}" "$@"
+        fi
+        export PYTHONNOUSERSITE=1
+        # Reuse the passive recorder's existing control protocol. No robot
+        # publisher/service is created here and no second recorder is started.
+        set +u
+        source /opt/ros/jazzy/setup.bash
+        source /home/minghuaz/pan1/agx_arm_ws/install/setup.bash
+        source /home/minghuaz/pan1/agx_arm_ws/src/piper_capture/scripts/env.sh
+        set -u
+        exec /usr/bin/python3 -m piper_capture.cli episode --brief \
+            --dataset "${JOYCON_DATASET:-/home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture}" "$@" ;;
+    run|record)
+        JOYCON_DO_RECORD=0
+        [[ "$JOYCON_SUBCOMMAND" == record ]] && JOYCON_DO_RECORD=1
+        JOYCON_CAMERAS="${JOYCON_START_CAMERAS:-1}"
+        JOYCON_PREVIEW="${JOYCON_CAMERA_PREVIEW:-1}"
+        JOYCON_ARGUMENTS=()
+        for JOYCON_ARGUMENT in "$@"; do
+            case "$JOYCON_ARGUMENT" in
+                --record|-r) JOYCON_DO_RECORD=1 ;;
+                --start-cameras|--cameras) JOYCON_CAMERAS=1 ;;
+                --no-start-cameras) JOYCON_CAMERAS=0 ;;
+                --no-camera-preview) JOYCON_PREVIEW=0 ;;
+                --camera-preview) JOYCON_PREVIEW=1 ;;
+                *) JOYCON_ARGUMENTS+=("$JOYCON_ARGUMENT") ;;
+            esac
+        done
+        JOYCON_DEFAULTS=(
+            --speed "${JOYCON_SPEED:-2}"
+            --orientation-gain "${JOYCON_ORIENTATION_GAIN:-1}"
+            --joint-margin-deg "${JOYCON_JOINT_MARGIN_DEG:-1}"
+            --translation-frame "${JOYCON_TRANSLATION_FRAME:-hand}"
+            --hand-reference "${JOYCON_HAND_REFERENCE:-arm}"
+            --translation-attitude "${JOYCON_TRANSLATION_ATTITUDE:-free}"
+            --gripper-open "${JOYCON_GRIPPER_OPEN:-0.07}"
+            --seconds "${JOYCON_SECONDS:-0}"
+            --input-timeout "${JOYCON_INPUT_TIMEOUT:-30}"
+            --tcp-offset "${JOYCON_TCP_X:-0}" "${JOYCON_TCP_Y:-0}" "${JOYCON_TCP_Z:-0.1425}"
+            --log-dir "${JOYCON_LOG_DIR:-/home/minghuaz/pan1/piper_joycon_logs}"
+        )
+        if [[ -n "${JOYCON_DEVICE:-}" ]]; then JOYCON_DEFAULTS+=(--device "$JOYCON_DEVICE"); fi
+        if [[ "$JOYCON_DO_RECORD" == 1 ]]; then
+            JOYCON_DEFAULTS+=(--record --save-dir "${JOYCON_SAVE_DIR:-/home/minghuaz/pan1/piper_data/joycon}"
+                --record-format "${JOYCON_RECORD_FORMAT:-compact}" --task "${JOYCON_TASK:-put the green block into the brown container}"
+                --dataset "${JOYCON_DATASET:-/home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture}"
+                --repo-id "${JOYCON_REPO_ID:-local/piper_pi05_capture}"
+                --dataset-format "${JOYCON_DATASET_FORMAT:-v3.0}"
+                --fps "${JOYCON_DATA_FPS:-15}" --crf "${JOYCON_RGB_CRF:-20}"
+                --video-preset "${JOYCON_VIDEO_PRESET:-veryfast}")
+            if [[ -n "${JOYCON_IMAGE_MODE:-}" ]]; then JOYCON_DEFAULTS+=(--image-mode "$JOYCON_IMAGE_MODE"); fi
+            if [[ -n "${JOYCON_EPISODE_ID:-}" ]]; then JOYCON_DEFAULTS+=(--episode-id "$JOYCON_EPISODE_ID"); fi
+            if [[ "$JOYCON_CAMERAS" == 1 ]]; then JOYCON_DEFAULTS+=(--start-cameras); fi
+            if [[ "$JOYCON_PREVIEW" == 0 ]]; then JOYCON_DEFAULTS+=(--no-camera-preview); fi
+        fi
+        exec bash "$JOYCON_START" run "${JOYCON_DEFAULTS[@]}" "${JOYCON_ARGUMENTS[@]}" ;;
+    init)
+        exec bash "$JOYCON_START" init --log-dir "${JOYCON_LOG_DIR:-/home/minghuaz/pan1/piper_joycon_logs}" "$@" ;;
+    home)
+        exec bash "$JOYCON_START" home \
+            --speed-deg-s "${JOYCON_HOME_SPEED_DEG_S:-3}" \
+            --timeout "${JOYCON_HOME_TIMEOUT:-90}" \
+            --log-dir "${JOYCON_LOG_DIR:-/home/minghuaz/pan1/piper_joycon_logs}" "$@" ;;
+    monitor)
+        exec bash "$JOYCON_START" monitor --input-timeout "${JOYCON_INPUT_TIMEOUT:-30}" "$@" ;;
+    mode|status|prepare|doctor|simulate)
+        exec bash "$JOYCON_START" "$JOYCON_SUBCOMMAND" "$@" ;;
+    *)
+        printf '未知命令：%s；用 joycon help 查看。\n' "$JOYCON_SUBCOMMAND" >&2
+        exit 2 ;;
+esac

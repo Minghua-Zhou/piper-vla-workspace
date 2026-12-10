@@ -1,0 +1,183 @@
+{
+  "repository": "https://github.com/box2ai-robotics/rebot-joycon.git",
+  "commit": "dd9797518609c3d3336734581fac6ee0d7ffdc1b",
+  "download_method": "approved GitHub connector; shell DNS unavailable",
+  "scope": "source snapshot: all non-Learning_Model text source, docs and B601 descriptions; binary B601 meshes/media and unused training monorepo excluded; not a git clone",
+  "files": [
+    {
+      "path": ".gitignore",
+      "git_blob_sha": "694a29346a71e689810f03e84fffd506aa59bd5f",
+      "bytes": 1374
+    },
+    {
+      "path": "AGENTS.md",
+      "git_blob_sha": "ddfae8270e89aeb4d5745c80179cd7a6087da31a",
+      "bytes": 3729
+    },
+    {
+      "path": "LICENSE",
+      "git_blob_sha": "22f63b5ee5d3e7d46c7673fe881eafe2ab343783",
+      "bytes": 1082
+    },
+    {
+      "path": "README.md",
+      "git_blob_sha": "1630eb3df55faa27e71d027284819129a5fcf7b8",
+      "bytes": 6978
+    },
+    {
+      "path": "README_zh.md",
+      "git_blob_sha": "b253c39e2a42da545aa664562f7768d8fc948592",
+      "bytes": 6297
+    },
+    {
+      "path": "URDF/reBot_B601_DM/LICENSE.mujoco-source",
+      "git_blob_sha": "227e0cafa503c7184eeeb70ad0ec01cb390af1f2",
+      "bytes": 14392
+    },
+    {
+      "path": "URDF/reBot_B601_DM/README.md",
+      "git_blob_sha": "e57fe7363142d93b5ebd8ae4a4cac095405abdc3",
+      "bytes": 5095
+    },
+    {
+      "path": "URDF/reBot_B601_DM/dh_parameters.csv",
+      "git_blob_sha": "e2e32b83c840e62c84e78c01a924afeedecb6a20",
+      "bytes": 641
+    },
+    {
+      "path": "URDF/reBot_B601_DM/dh_parameters.json",
+      "git_blob_sha": "3de235a829a2025e2e726dc089e3563472c28625",
+      "bytes": 2432
+    },
+    {
+      "path": "URDF/reBot_B601_DM/gripper_100mm_validation.json",
+      "git_blob_sha": "8540f42c0af09a0936b3bd624c3a4d85f2bcced3",
+      "bytes": 2764
+    },
+    {
+      "path": "URDF/reBot_B601_DM/gripper_control_validation.json",
+      "git_blob_sha": "5e13ece3ba403ede04e01b7f90e5c14f8576d1d5",
+      "bytes": 1624
+    },
+    {
+      "path": "URDF/reBot_B601_DM/reBot_B601_DM.xml",
+      "git_blob_sha": "cecc60928021c0115bedf73032e3d31adc5493f3",
+      "bytes": 18743
+    },
+    {
+      "path": "URDF/reBot_B601_DM/scene.xml",
+      "git_blob_sha": "3fe087ee64af8dd59cc9e503ba3cb590e590aa18",
+      "bytes": 917
+    },
+    {
+      "path": "URDF/reBot_B601_DM/urdf/ReBot_Arm_DM.urdf",
+      "git_blob_sha": "1d9ed8037b6fbe3e1e320208fab1bc95014738a3",
+      "bytes": 16175
+    },
+    {
+      "path": "URDF/reBot_B601_DM/validation.json",
+      "git_blob_sha": "d698b612a7474445678b2e43f61ca6973cd7cda0",
+      "bytes": 178
+    },
+    {
+      "path": "docs/CODEX_PROJECT_MAP.md",
+      "git_blob_sha": "a0930ac724d254a97028bb0704c57bd8d4df2a88",
+      "bytes": 5816
+    },
+    {
+      "path": "docs/RUNBOOK.md",
+      "git_blob_sha": "06bd4a4f545fc5713b5c302a20c7c3a2b15a8f12",
+      "bytes": 42550
+    },
+    {
+      "path": "docs/research/gripper_control.md",
+      "git_blob_sha": "c28a90beb50cf45534f4f8ee5cee4f4faaa3ef08",
+      "bytes": 35269
+    },
+    {
+      "path": "docs/research/hardware_zero.md",
+      "git_blob_sha": "b5877b15eb605e0f1b197245868743ec9d6c3a35",
+      "bytes": 2950
+    },
+    {
+      "path": "examples/0_calibrate_rebot.py",
+      "git_blob_sha": "2767a5c8623030de96b9f5611c1dc314b8dae281",
+      "bytes": 5461
+    },
+    {
+      "path": "examples/1_ReBot_B601_DM_Key_qpos_SIM.py",
+      "git_blob_sha": "baf10fe8d25e7cd93646da3e2d6b258669c495e0",
+      "bytes": 7203
+    },
+    {
+      "path": "examples/2_ReBot_B601_DM_Key_Gpos_SIM.py",
+      "git_blob_sha": "cf2ad8dc024c9003bffe8c8ab04032bfcf75f8cd",
+      "bytes": 9380
+    },
+    {
+      "path": "examples/3_ReBot_B601_DM_Joycon_Gpos_SIM.py",
+      "git_blob_sha": "c0cd3d2797439cbcd33f101ecb0f9a3aba69fa03",
+      "bytes": 7933
+    },
+    {
+      "path": "examples/4_ReBot_B601_DM_Key_qpos_REAL.py",
+      "git_blob_sha": "2208ba1a24c73be206bdea1c2e9b3367317acb48",
+      "bytes": 8554
+    },
+    {
+      "path": "examples/5_ReBot_B601_DM_Key_Gpos_REAL.py",
+      "git_blob_sha": "b8c22409d0e7763cb10f9acc7a68045405f05f63",
+      "bytes": 10569
+    },
+    {
+      "path": "examples/6_ReBot_B601_DM_Joycon_Gpos_REAL.py",
+      "git_blob_sha": "de50c730e0c0758ea9a834b882dd42df1da70ea0",
+      "bytes": 8565
+    },
+    {
+      "path": "examples/Motor_CAN.py",
+      "git_blob_sha": "a0cca0b6d3e53412c8445837c306eeec549f9cce",
+      "bytes": 23808
+    },
+    {
+      "path": "examples/ReBot_Kinematics.py",
+      "git_blob_sha": "5cc8d3717207fcc523cb6323cbb05438330349c7",
+      "bytes": 7411
+    },
+    {
+      "path": "examples/ReBot_SDK.py",
+      "git_blob_sha": "cae7867d5355b14eeabaa198d23c0f82401fcb72",
+      "bytes": 21714
+    },
+    {
+      "path": "examples/gripper_protection.py",
+      "git_blob_sha": "fcf016ec2c7b881a1d4d9c65500e14daa00d0463",
+      "bytes": 2146
+    },
+    {
+      "path": "examples/rebot_port.py",
+      "git_blob_sha": "65e62faa817cc2e6a270c4dc50b110a8e8ec6e21",
+      "bytes": 559
+    },
+    {
+      "path": "examples/runtime_log.py",
+      "git_blob_sha": "c40c82bc0881f5c6b251572abfa9be3eac702e07",
+      "bytes": 4000
+    },
+    {
+      "path": "gravity_compensation/gravity_compensation.py",
+      "git_blob_sha": "e5085a640383c17564d7062a886c86667707a03a",
+      "bytes": 13892
+    },
+    {
+      "path": "gravity_compensation/run_gravity_compensation.py",
+      "git_blob_sha": "4a5be1164e8be8b234ffd7c653d54b7d4bef3355",
+      "bytes": 4348
+    },
+    {
+      "path": "requirements.txt",
+      "git_blob_sha": "7d2d9c0ab9a7aa0a4f030d3bab0e3ab12c9cff94",
+      "bytes": 462
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+<mujoco model="piper_scene">
+  <include file="piper_camera.xml"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="120" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+      markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 1" dir="0.6 0 -0.8"/>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+        <!-- 桌面 -->
+    <geom name="table"
+          type="box"
+          pos="0.4 0 0.09"
+          size="0.28 0.33 0.04"
+          rgba="0.55 0.38 0.23 1"
+          friction="1 0.005 0.0001"/>
+
+    <!-- 碗：圆形底部 + 八片侧壁 -->
+    <body name="bowl" pos="0.45 0.12 0.13">
+
+      <geom name="bowl_bottom"
+            type="cylinder"
+            pos="0 0 0.008"
+            size="0.073 0.008"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="0.066 0 0.04"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="0.0467 0.0467 0.04"
+            euler="0 0 0.785398"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="0 0.066 0.04"
+            euler="0 0 1.570796"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="-0.0467 0.0467 0.04"
+            euler="0 0 2.356194"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="-0.066 0 0.04"
+            euler="0 0 3.141593"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="-0.0467 -0.0467 0.04"
+            euler="0 0 3.926991"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="0 -0.066 0.04"
+            euler="0 0 4.712389"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+      <geom type="box" pos="0.0467 -0.0467 0.04"
+            euler="0 0 5.497787"
+            size="0.007 0.028 0.03"
+            rgba="0.2 0.5 0.9 1"/>
+
+    </body>
+
+    <!-- 胡萝卜：暂时使用橙色胶囊体 -->
+    <body name="carrot" pos="0.35 -0.12 0.165">
+
+      <freejoint/>
+
+      <geom name="carrot_geom"
+            type="capsule"
+            size="0.014 0.055"
+            quat="0.707107 0 0.707107 0"
+            mass="0.03"
+            rgba="1 0.35 0.05 1"
+            friction="1 0.01 0.001"/>
+
+    </body>
+
+    <!-- 外部相机 -->
+    <camera name="external_camera"
+            pos="0.7 -0.65 0.7"
+            zaxis="0.3 -0.65 0.55"
+            fovy="55"/>
+  </worldbody>
+</mujoco>

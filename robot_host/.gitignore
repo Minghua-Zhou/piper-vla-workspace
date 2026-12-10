@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv*/
+build/
+install/
+log/
+logs/
+piper_data/
+piper_*_logs/
+captures/
+*.mp4
+*.parquet
+*.mcap
+
+# The pinned LeRobot Python package contains a source directory named datasets.
+!/agx_arm_ws/vendor/**/lerobot/datasets/

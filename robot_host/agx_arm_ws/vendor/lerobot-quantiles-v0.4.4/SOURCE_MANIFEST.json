@@ -1,0 +1,9 @@
+{
+  "upstream": "https://github.com/huggingface/lerobot",
+  "revision": "v0.4.4",
+  "upstream_path_prefix": "src/",
+  "git_blobs": {
+    "lerobot/datasets/compute_stats.py": "61e174d5cafe68fe2067e02c080c45740601b947",
+    "lerobot/datasets/v30/augment_dataset_quantile_stats.py": "900a43a4f0d04c988329bb0091e7ce5f0cf9701e"
+  }
+}

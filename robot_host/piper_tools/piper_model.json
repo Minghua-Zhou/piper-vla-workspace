@@ -1,0 +1,124 @@
+{
+  "model": "piper",
+  "driver_node": "/agx_arm_ctrl_single_node",
+  "can_port": "can0",
+  "effector_type": "agx_gripper",
+  "joints": [
+    "joint1",
+    "joint2",
+    "joint3",
+    "joint4",
+    "joint5",
+    "joint6"
+  ],
+  "joint_limits_rad": {
+    "joint1": [
+      -2.6179938,
+      2.6179938
+    ],
+    "joint2": [
+      0.0,
+      3.1415926
+    ],
+    "joint3": [
+      -2.9670597,
+      0.0
+    ],
+    "joint4": [
+      -1.7453292,
+      1.7453292
+    ],
+    "joint5": [
+      -1.22173,
+      1.22173
+    ],
+    "joint6": [
+      -2.9670597,
+      2.9670597
+    ]
+  },
+  "sdk_joint_limits_rad": {
+    "joint1": [
+      -2.617994,
+      2.617994
+    ],
+    "joint2": [
+      0.0,
+      3.141593
+    ],
+    "joint3": [
+      -2.96706,
+      0.0
+    ],
+    "joint4": [
+      -1.74533,
+      1.74533
+    ],
+    "joint5": [
+      -1.22173,
+      1.22173
+    ],
+    "joint6": [
+      -2.96706,
+      2.96706
+    ]
+  },
+  "urdf_joint_limits_rad": {
+    "joint1": [
+      -2.6179938,
+      2.6179938
+    ],
+    "joint2": [
+      0.0,
+      3.1415926
+    ],
+    "joint3": [
+      -2.9670597,
+      0.0
+    ],
+    "joint4": [
+      -1.7453292,
+      1.7453292
+    ],
+    "joint5": [
+      -1.2217304,
+      1.2217304
+    ],
+    "joint6": [
+      -2.9670597,
+      2.9670597
+    ]
+  },
+  "gripper_width_m": [
+    0.0,
+    0.1
+  ],
+  "gripper_force_n": [
+    0.5,
+    3.0
+  ],
+  "default_force_n": 1.0,
+  "max_jog_deg": 2.0,
+  "source_checks": [
+    {
+      "path": "/home/minghuaz/pan1/pyAgxArm/pyAgxArm/api/constants.py",
+      "sha256": "f2ab8c10696d82ce23a279ca6ad2fcaf2c60848beca423c192cddeac4360c1aa"
+    },
+    {
+      "path": "/home/minghuaz/pan1/agx_arm_ws/install/agx_arm_ctrl/lib/python3.12/site-packages/agx_arm_ctrl/agx_arm_ctrl_single_node.py",
+      "sha256": "4917a218b11be430e5325a0127eb674e700df5f22210b0be2f72a26221c2c16a"
+    },
+    {
+      "path": "/home/minghuaz/pan1/agx_arm_ws/install/agx_arm_ctrl/lib/python3.12/site-packages/agx_arm_ctrl/effector/agx_gripper.py",
+      "sha256": "1e2abe08299a5dd5c665e217a1b756c217d7413ee90efc48c39e40d88f28193a"
+    },
+    {
+      "path": "/home/minghuaz/pan1/agx_arm_ws/install/agx_arm_ctrl/share/agx_arm_ctrl/launch/start_single_agx_arm.launch.py",
+      "sha256": "d4a1c61d0f98e9e06e164a92b570da756cf050b43501bab649c1741288f357e9"
+    },
+    {
+      "path": "/home/minghuaz/pan1/agx_arm_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper/urdf/piper_description.urdf",
+      "sha256": "d9e97fec40ae47d12cf482417acec48706ce4a1398b31b91f328d5b3d75f6183"
+    }
+  ]
+}

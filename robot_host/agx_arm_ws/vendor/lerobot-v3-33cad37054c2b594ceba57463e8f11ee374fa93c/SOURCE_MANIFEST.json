@@ -1,0 +1,20 @@
+{
+  "upstream": "https://github.com/huggingface/lerobot",
+  "revision": "33cad37054c2b594ceba57463e8f11ee374fa93c",
+  "purpose": "Unmodified source subset for official LeRobotDataset v3 API; full dependency list in upstream pyproject.toml. Dataset-only environment uses existing CPU packages.",
+  "files": {
+    "LICENSE": "eac4d3385a90f6f73eb782c72a523e56492aed8cdf355d10e5636213e327de79",
+    "pyproject.toml": "595aeb48f0db8e2edf210a0141b87b1dc5ddacdecf0d7d85f0b44641fb9d0a36",
+    "src/lerobot/__init__.py": "324bf3f3e2abeaecb863cdd00d0e40ebdd46634d87d6b407c5ad664a66588128",
+    "src/lerobot/__version__.py": "9f715bc68c1bd8536a4f9ed1328069b7f8af0fb82c1a4327754d89c2e48bd481",
+    "src/lerobot/configs/types.py": "ce2fcf545767ee27a1d9fa1f3a3a3557761cb532ec21286ef6a991653717d361",
+    "src/lerobot/constants.py": "630f130e1a3f7d2161f1a02b118e476d9af3e7070d8a417d47d233b0e8de1870",
+    "src/lerobot/datasets/backward_compatibility.py": "db8728344f4f922a5358167b296b50b83fcdcfcc5b3eebec333963705535c736",
+    "src/lerobot/datasets/compute_stats.py": "1b3543c583f8988a8ced638605aaf0039806658f1e15ffb3ea1c0cbd1e8cfb97",
+    "src/lerobot/datasets/image_writer.py": "4e8904c5ff54cb78b6d6564053d54b63bfa75b571ee208e2fd030c9c5926bed0",
+    "src/lerobot/datasets/lerobot_dataset.py": "6f7417b95c462f77474eb5d41e7e3ee5e58456b26b19a0f74b4196e7c04fb8ab",
+    "src/lerobot/datasets/utils.py": "45eff890b9a7f4365118e26f519902c5dee5bd76e1633b0509db53b47669a7c8",
+    "src/lerobot/datasets/video_utils.py": "9f5be49422aecd0a49f660406252aa713898409c564b1dc4bb97c210a51bb2c1",
+    "src/lerobot/utils/utils.py": "b05ca84dab5683b02978122c2ce96413bf88fc7b616a654e1ef91608222ba649"
+  }
+}

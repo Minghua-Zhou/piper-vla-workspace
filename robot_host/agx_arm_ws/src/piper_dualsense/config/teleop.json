@@ -1,0 +1,16 @@
+{
+  "rate_hz": 50.0,
+  "deadzone": 0.12,
+  "joint_speed_deg_s": 3.0,
+  "joint_accel_deg_s2": 15.0,
+  "gripper_speed_m_s": 0.005,
+  "gripper_accel_m_s2": 0.025,
+  "fine_scale": 0.25,
+  "lead_deg": 1.0,
+  "gripper_lead_m": 0.003,
+  "tracking_error_deg": 3.0,
+  "max_dt": 0.1,
+  "force_n": 1.0,
+  "joint_guard_deg": 0.25,
+  "feedback_tolerance_deg": 0.1
+}

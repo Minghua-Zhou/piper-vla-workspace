@@ -1,0 +1,3 @@
+# First-generation right Joy-Con; local active desktop session only.
+# Name sorts before 73-seat-late.rules so its uaccess builtin applies.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="*:057E:2007.*", TAG+="uaccess"

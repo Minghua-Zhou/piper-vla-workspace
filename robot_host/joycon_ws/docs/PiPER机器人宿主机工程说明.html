@@ -1,0 +1,923 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PiPER 机器人宿主机工程说明</title><style>
+:root{color-scheme:light;color:#172d38;background:#f1f4f5;font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif;line-height:1.8}
+*{box-sizing:border-box}body{margin:0}main{max-width:1060px;margin:32px auto;padding:36px clamp(18px,5vw,64px);background:white}
+h1,h2,h3{line-height:1.36;scroll-margin-top:1em}h1{font-size:clamp(1.7rem,4vw,2.6rem);color:#113a46}h2{margin:2.2em 0 .65em;padding-top:.7em;border-top:1px solid #bbcbd0}h3{margin:1.4em 0 .5em}a{color:#005c74;text-underline-offset:.2em}p,li{overflow-wrap:anywhere}li{margin:.35em 0}.toc{padding:16px 24px;background:#edf4f4}.toctitle{font-weight:700}.toc ul{columns:2;padding-left:1.4em}.toc li{break-inside:avoid}
+table{border-collapse:collapse;width:100%;font-size:.94em}td,th{border:1px solid #d4dfe1;text-align:left;padding:8px 12px;vertical-align:top;overflow-wrap:anywhere}th{background:#edf3f3}pre{padding:14px 16px;background:#eff3f5;border-radius:4px;overflow:auto;line-height:1.55}code{font-family:"DejaVu Sans Mono",monospace;font-size:.9em;overflow-wrap:anywhere}p code,td code,li code{color:#204e60}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px}label{display:block}input:not([type=checkbox]),textarea,select{display:block;width:100%;padding:8px;border:1px solid #a1b6bd;border-radius:4px;font:inherit}button{padding:7px 14px;color:white;background:#15546b;border:0;border-radius:4px;cursor:pointer}.generator{background:#f5f8f8;padding:16px}.generator small,.sub{font-size:.85em}.check{margin:8px 0}
+@media(max-width:620px){main{margin:0}.toc ul{columns:1}td,th{padding:5px}table{display:block;overflow:auto}}
+@media print{body,main{margin:0;padding:0;background:white}h2,h3{break-after:avoid}tr{break-inside:avoid}pre{white-space:pre-wrap}.generator button{display:none}}
+</style></head><body><main>
+<h1 id="piper">PiPER 机器人宿主机工程说明</h1>
+<p><strong>从手眼标定、遥操作到 LeRobot 数据交付与远程执行</strong><br />
+Ubuntu · ROS 2 Jazzy · AgileX PiPER 六轴单臂 · 2026 年 12 月整理</p>
+<p>本机把一次人工抓取变成可训练、可追溯的示范：操作者用右 Joy-Con 移动机械臂，驱动返回实测关节和夹爪开度，两台相机观察同一动作，采集器将观测和实际下发的目标按时间配对。标定工具另行建立相机与机械臂之间的坐标关系。结束一条示范后，本机会保留原始记录、生成清洗版本，并可把多条合格示范合成一份计算主机可读的数据集。</p>
+<p>下文路径以 <code>~/pan1</code> 为根。历史标定有现场记录；新采集、质检和远程接口有本机源码。远端训练、模型权重、已完成的跨机同步和真机策略闭环需要各自的运行记录支持，本机交付的是数据和客户端接口。</p>
+<div class="toc"><span class="toctitle">章节导航</span><ul>
+<li><a href="#system">系统如何连起来</a></li>
+<li><a href="#ros-interfaces">ROS 2 节点、消息与现场操作</a><ul><li><a href="#ros-nodes">节点清单</a></li><li><a href="#ros-topics">话题和消息量</a></li><li><a href="#ros-services">服务和进程间通信</a></li><li><a href="#ros-cli">ROS 命令</a></li><li><a href="#ros-workflows">工程入口</a></li></ul></li>
+<li><a href="#host">主机环境、源码和早期仿真</a></li>
+<li><a href="#arm">机械臂接入、运动和控制权</a></li>
+<li><a href="#camera-streams">双相机采集和画质调整</a></li>
+<li><a href="#calibration">手眼标定、相机内参与固定相机外参</a></li>
+<li><a href="#teleop">遥操作、姿态估计和 IK</a></li>
+<li><a href="#capture-flow">每条示范怎么采、怎么结束</a></li>
+<li><a href="#data">时间同步、动作来源与磁盘契约</a></li>
+<li><a href="#quality">清洗、门禁与发布</a></li>
+<li><a href="#transfer">数据传输和两台机器分工</a></li>
+<li><a href="#maintenance">历史 MCAP、格式迁移和故障定位</a></li>
+<li><a href="#sources">上游基线与本机交付清单</a></li>
+<li><a href="#commands">Joy-Con 参数与命令生成器</a></li>
+</ul>
+</div>
+<h2 id="system">系统如何连起来</h2>
+<table>
+<thead>
+<tr>
+<th>环节</th>
+<th>输入与传输</th>
+<th>本机实现与产物</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>仿真与模型准备</td>
+<td>MuJoCo MJCF 模型、关节执行器、虚拟相机</td>
+<td>场景预览、逐轴轨迹录放、腕部及外部相机渲染；真机运动学另读 PiPER URDF</td>
+</tr>
+<tr>
+<td>执行与反馈</td>
+<td>USB–CAN → SocketCAN <code>can0</code> → AgileX SDK／ROS 驱动</td>
+<td>六个关节、夹爪、TCP 和诊断话题；统一七维绝对目标、限位和控制门</td>
+</tr>
+<tr>
+<td>双相机与标定</td>
+<td>D405 经 librealsense／RealSense ROS，C960 经 V4L2／usb_cam</td>
+<td>彩色图、原始深度、CameraInfo；腕部到 TCP 和固定相机到基座的外参</td>
+</tr>
+<tr>
+<td>人工遥操作</td>
+<td>蓝牙 Joy-Con 原始 HID 或 DualSense 游戏手柄 → 本机控制进程</td>
+<td>末端遥操／关节点动；目标经监护程序和同一驱动执行</td>
+</tr>
+<tr>
+<td>采集与清洗</td>
+<td>ROS 2 话题 → 时间缓冲 → 15 Hz 样本 → 后台编码</td>
+<td>LeRobot v3.0、无损深度、命令来源、会话日志；合格示范可发布</td>
+</tr>
+<tr>
+<td>跨机交付与部署</td>
+<td>数据集按文件交付；在线推理按官方远程协议交换观测和动作</td>
+<td>计算机训练及运行 Policy Server；宿主机安全执行并发布关节目标</td>
+</tr>
+</tbody>
+</table>
+<p><strong>三个频率各有用途。</strong> 相机以配置的约 30 Hz 产生原始消息。Joy-Con 的控制循环以 50 Hz 更新关节目标。保存示范和拟部署的策略执行频率均为 15 Hz。相机帧、控制指令、数据集行号由时间戳关联，各自计数独立。</p>
+<h2 id="ros-interfaces">ROS 2 节点、消息与现场操作</h2>
+<p>采一条 Joy-Con 示范时，先由驱动发布实测关节、夹爪和 TCP 位姿。手柄节点读取反馈，计算绝对目标并发给同一驱动。录制器同时监听反馈、命令、图像和遥操状态，再按 15 Hz 生成数据行。这样一条示范保留了三件不同的事：操作者发出了什么命令，机械臂实际到了哪里，以及两台相机在什么时候看到了它。</p>
+<table>
+<thead>
+<tr>
+<th>要回答的问题</th>
+<th>按本机源码统计</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>写了哪些 ROS 节点？</td>
+<td>下表列出 <strong>24 个由本机项目代码创建的现场节点名或命名模式</strong>，分布在 4 个 PiPER 功能包、辅助脚本和 RTC 插件中。相同实现用于不同命令时列出各自节点名；PID、UUID、源码与安装副本均不重复计数。节点名数量与独立算法或同时启动的进程数量各有不同。</td>
+</tr>
+<tr>
+<td>双相机采集器接收多少路？</td>
+<td>常规 compact 录制 <strong>12 个订阅</strong>。Joy-Con 模式增加遥操状态，合计 <strong>13 个不同话题、6 种消息类型</strong>。其中有 3 个可能的命令入口，一条示范可以只在其中一个收到实际命令。</td>
+</tr>
+<tr>
+<td>加上手柄和监护有多少通信？</td>
+<td>以 Joy-Con 执行及录制器显式使用的话题名取并集，在上述 13 个基础上增加手柄输入镜像、目标预览、心跳、应答和 3 个设备诊断，共 <strong>20 个业务话题、8 种消息类型</strong>。驱动还提供扩展运动接口，标定、DualSense 和运行时参数服务见后表。</td>
+</tr>
+<tr>
+<td>有没有新定义 ROS 消息？</td>
+<td>本机 4 个 PiPER 包没有新增 <code>.msg</code>、<code>.srv</code> 或 <code>.action</code> 定义。项目实现的是标准消息的收发、时序、字段约定和应用服务。AgileX 自带的 3 个自定义消息以及官方 RTC 的跨机通信另列。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="ros-nodes">现场节点名与启动条件</h3>
+<p>源码目录 <code>agx_arm_ws/src/piper_包名/piper_包名/</code> 中的 Python 模块随包安装。下表省略节点开头的根命名空间 <code>/</code>。例如运行图中的 <code>/piper_joycon</code> 对应表内的 <code>piper_joycon</code>。</p>
+<table>
+<thead>
+<tr>
+<th>环节与数量</th>
+<th>节点名</th>
+<th>入口、输入、输出及生存期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>驱动启动与单次运动工具 · 3</td>
+<td><code>piper_start_driver_check</code>、<code>piper_cli</code>、<code>my_piper_move_joint</code></td>
+<td><code>piper_tools/start_driver.sh</code> 的临时节点发现已有驱动和关节反馈发布者，决定启动或复用。工具 <code>piper_tools/piper_cli.py</code> 订阅关节及三个诊断，查询驱动参数，按所选命令读取状态、点动单轴或控制夹爪。<code>ros2 run piper_control move_joint</code> 从反馈取当前各轴位置，生成完整六轴目标，经 <code>/control/move_j</code> 发送；<code>piper_tools/movejoint.py</code> 使用同一节点名。</td>
+</tr>
+<tr>
+<td>Joy-Con · 5</td>
+<td><code>piper_joycon</code>、<code>piper_joycon_watchdog</code>、<code>piper_joycon_mode</code>、<code>piper_joycon_home</code>、<code>piper_joycon_init</code></td>
+<td><code>ros_node.py</code> 读 HID、关节、诊断与 TCP，按 50 Hz 默认控制周期更新 IK、手柄状态和目标。<code>watchdog.py</code> 在执行期间独立监护。<code>takeover.py</code> 在 mode 操作时读取或切换 CAN 模式。<code>homing.py</code> 支持缓慢回零并保持夹爪，或生成随机合法初始目标。Joy-Con 的 status 和 prepare 共用下一行的 ROS 实现。</td>
+</tr>
+<tr>
+<td>DualSense 及共享主机接口 · 6</td>
+<td><code>piper_dualsense</code>、<code>piper_dualsense_watchdog</code>、<code>piper_dualsense_status</code>、<code>piper_dualsense_prepare</code>、<code>piper_dualsense_recover</code>、<code>piper_capture_home</code></td>
+<td><code>ros_node.py</code> 把 evdev 输入变成关节预览或真机目标，默认 50 Hz。<code>host.py</code> 封装关节、诊断、参数、门控和命令，两个手柄及 RTC 共用。<code>cli.py</code> 实现状态读取、准备使能与边界恢复。<code>homing.py</code> 在相应的采集准备阶段以 <code>/control/move_j</code> 下发目标并监听反馈。两套手柄各有独立命名的看门狗。</td>
+</tr>
+<tr>
+<td>录制、相机准备与现场预览 · 4</td>
+<td><code>piper_compact_recorder_&lt;8位&gt;</code>、<code>piper_capture_inspect_&lt;8位&gt;</code>、<code>piper_capture_camera_preview_&lt;PID&gt;</code>、<code>piper_wrist_capture_settings</code></td>
+<td>分别由 <code>compact_record.py</code>、<code>record.py</code>、<code>camera_preview.py</code>、<code>wrist_settings.py</code> 创建。第一项在会话内持续接收消息写盘；第二项为旧 bag 录制抓取发布者、类型和 QoS 快照后退出；第三项订阅两路 RGB，显示两个 Qt 窗口；第四项在复用腕部相机时通过参数服务读取配置、写入曝光和增益并回读。</td>
+</tr>
+<tr>
+<td>标定 · 3</td>
+<td><code>chessboard_pose</code>、<code>piper_handeye_check</code>、<code>piper_c960_extrinsics</code></td>
+<td><code>piper_capture/chessboard_pose.py</code> 订阅腕部彩色图和内参，发布棋盘位姿与调试图。<code>handeye_check.py</code> 订阅棋盘与 TCP 位姿，保存独立复测数据。<code>c960_extrinsics.py</code> 订阅全局图和内参，结合棋盘在基座下的参考位姿，落盘固定相机外参。手眼求解节点来自下表的标定包。</td>
+</tr>
+<tr>
+<td>单帧取图与相机调参 · 2</td>
+<td><code>piper_wrist_photo</code>、<code>c960_contrast_photos</code></td>
+<td><code>piper_wrist_photo.sh</code> 等待一条腕部 RGB，经 <code>cv_bridge</code> 转 BGR，OpenCV 保存带时间名的 PNG。<code>piper_capture/scripts/compare_c960_contrast.py</code> 逐组设置 V4L2 控件，读取全局图像并保存对照图，结束时恢复控件。</td>
+</tr>
+<tr>
+<td>策略执行 · 1</td>
+<td><code>piper_rtc_client</code></td>
+<td><code>agx_arm_ws/clients/lerobot_robot_piper_ros</code> 作为官方 rollout 的硬件插件创建该节点。订阅关节、三个诊断、双 RGB 及看门狗应答，发送绝对目标与心跳，提供软件停止服务。插件复用 <code>piper_dualsense_watchdog</code> 及其命名空间。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>框架和上游节点的分工</strong>也决定了现场会看到哪些名字。</p>
+<table>
+<thead>
+<tr>
+<th>来源或场景</th>
+<th>ROS 节点、程序与通信</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AgileX 单臂驱动</td>
+<td><code>agx_arm_ctrl</code> 的 <code>/agx_arm_ctrl_single_node</code> 是 ROS 与 SocketCAN 之间的接口。以 <code>can_port=can0</code>、<code>arm_type=piper</code>、<code>effector_type=agx_gripper</code> 启动。驱动主体来自上游，本机 CAN 启动与驱动修改见 <code>pi05_project/github/patches/agx_arm_ros.patch</code>。</td>
+</tr>
+<tr>
+<td>两台实际相机</td>
+<td><code>realsense2_camera</code> 的 <code>/piper/wrist</code> 发布 D405 彩色、原始深度、两套内参和静态坐标关系；<code>usb_cam_node_exe</code> 的 <code>/piper/global/c960</code> 发布 C960 图像和内参。本机提供两个 launch、V4L2 控件适配及 usb_cam 时间戳补丁。图像话题使用相机命名空间，参数服务使用节点的完整名称。</td>
+</tr>
+<tr>
+<td>手眼求解及工具</td>
+<td><code>handeye_ws/src/handeye_calibration_ros</code> 中的 <code>/agx_arm_calibration</code> 在本机标定流程中按操作员采样请求分别读取棋盘和 TCP 的 <code>PoseStamped</code>，求解并写 JSON。同包 <code>/handeye_calibration</code> 保留旧式 <code>/piper_ctrl_node/end_pose</code>（<code>geometry_msgs/msg/Pose</code>）和 <code>/aruco_single/pose</code> 入口。<code>setup.py</code> 另登记 <code>handeye_accuracy_test</code>、<code>target_pose_in_base</code>，当前源目录缺少对应模块；本机复测入口是 <code>piper_handeye.sh --check</code>。RQt 用于图像预览，ROS <code>camera_calibration</code> 的 <code>cameracalibrator</code> 用于 C960 内参。</td>
+</tr>
+<tr>
+<td>旧整包录制</td>
+<td><code>record.py</code> 启动官方 <code>rosbag2</code>，节点名 <code>/piper_recorder_&lt;6位&gt;</code>。按正则订阅反馈、控制、两相机话题及 <code>/tf</code>、<code>/tf_static</code>、<code>/clock</code>、<code>/parameter_events</code> 等，使用 MCAP 存储。实际发现的话题随 ROS 图变化。</td>
+</tr>
+<tr>
+<td>运动规划与可视化资源</td>
+<td>上游 <code>agx_arm_description</code> 提供 URDF、模型与显示 launch，<code>agx_arm_moveit</code> 提供 <code>move_group</code>、RViz、robot_state_publisher 和控制器配置。可选 <code>control_gate</code> 节点监听轨迹 action 的 <code>…/follow_joint_trajectory/_action/status</code>（<code>action_msgs/msg/GoalStatusArray</code>），按目标状态调用 <code>control_enable</code>。当前 Joy-Con 采集直接用本机 IK 和 JointState。</td>
+</tr>
+<tr>
+<td>早期原型与开发夹具</td>
+<td><code>ros2_self/src/robot_learning</code> 的 <code>robot_observer</code> 入口只打印提示，类内未完成订阅。开发测试另有 <code>piper_tools/tests/ros_mock_driver.py</code> 的模拟驱动，以及 <code>piper_capture/tests/run_compact_live_fixture.py</code> 的 <code>piper_capture_safe_test_&lt;8位&gt;</code> 合成消息源。前者使用隔离 ROS 域，后者为测试流加独立话题前缀。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="ros-topics">话题字典与消息内容</h3>
+<p>下面前三组和两条附加订阅合计为 Joy-Con 录制器的 13 个输入。<code>compact_sync.py</code> 定义路径，<code>compact_record.py</code> 创建端点。同名话题在同一行中只计一次。</p>
+<table>
+<thead>
+<tr>
+<th>组别</th>
+<th>发布端 → 订阅端</th>
+<th>完整话题和 ROS 类型</th>
+<th>使用方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>传感器与本体 · 5</td>
+<td>相机或机械臂 → 录制器；预览、标定、遥操或 RTC 按需订阅其中一部分</td>
+<td><code>/piper/global/image_raw</code>、<code>/piper/wrist/color/image_raw</code>、<code>/piper/wrist/depth/image_rect_raw</code> 为 <code>sensor_msgs/msg/Image</code>；<code>/feedback/joint_states</code> 为 <code>sensor_msgs/msg/JointState</code>；<code>/feedback/tcp_pose</code> 为 <code>geometry_msgs/msg/PoseStamped</code></td>
+<td>两路 RGB 和一路 16UC1 深度默认请求 640×480、30 Hz。关节名对应六个 rad 和一个 m；TCP 带坐标系、位置和四元数。驱动反馈循环的默认参数 <code>pub_rate=200</code> Hz，实际消息受 CAN 数据可用性影响。</td>
+</tr>
+<tr>
+<td>真实命令 · 3</td>
+<td>遥操、回零等命令源 → 驱动；录制器同时监听</td>
+<td><code>/control/joint_states</code>、<code>/control/move_j</code>、<code>/control/move_js</code> 均为 <code>sensor_msgs/msg/JointState</code></td>
+<td>解析消息中的 <code>name[]</code> 与 <code>position[]</code>，按时间保留已下发的臂与爪目标。单独夹爪命令可带 <code>effort</code>；数据集 action 只含六轴角度与开度。</td>
+</tr>
+<tr>
+<td>相机内参 · 3</td>
+<td>两个相机驱动 → 录制器、标定工具</td>
+<td><code>/piper/global/camera_info</code>、<code>/piper/wrist/color/camera_info</code>、<code>/piper/wrist/depth/camera_info</code> 均为 <code>sensor_msgs/msg/CameraInfo</code></td>
+<td>消息含分辨率、畸变模型与系数 D、内参 K、校正矩阵 R、投影矩阵 P 以及 frame_id，用于识别与该流对应的成像模型。</td>
+</tr>
+<tr>
+<td>静态坐标系 · 1</td>
+<td>静态 TF 发布者 → 录制器</td>
+<td><code>/tf_static</code>，<code>tf2_msgs/msg/TFMessage</code></td>
+<td>保存父子坐标系、平移及四元数。D405 流间变换和工程手眼外参有各自来源；手眼求解文件见标定章。</td>
+</tr>
+<tr>
+<td>遥操状态 · 1</td>
+<td><code>piper_joycon</code> → Joy-Con 录制器</td>
+<td><code>/piper/joycon/state</code>，<code>std_msgs/msg/String</code></td>
+<td>格式为状态名和原因；<code>READY</code> 或 <code>ACTIVE</code> 放行。锁定或出错时清空命令缓存，活动示范会记录问题。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>执行、监护及扩展接口</strong>如下。花括号中的每个值对应一个完整的 ROS 名称。</p>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>ROS 类型</th>
+<th>方向、数据和触发条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/feedback/{arm_status,motor_status,gripper_status}</code></td>
+<td><code>diagnostic_msgs/msg/DiagnosticArray</code></td>
+<td>驱动 → 遥操、命令工具、RTC。2 Hz 诊断定时器。读取控制模式、运动状态、驱动使能、故障和通信状态，按 <code>DiagnosticStatus.name</code> 与 KeyValue 键解析。</td>
+</tr>
+<tr>
+<td><code>/piper/{joycon,dualsense}/joy</code></td>
+<td><code>sensor_msgs/msg/Joy</code></td>
+<td>手柄节点 → ROS 观察者。按收到的输入发布 axes、buttons。Joy-Con 的 axes 为摇杆和姿态，按键顺序见 <code>piper_joycon/ros_node.py</code>。IK 直接使用本机 HID 输入。</td>
+</tr>
+<tr>
+<td><code>/piper/{joycon,dualsense}/preview</code></td>
+<td><code>sensor_msgs/msg/JointState</code></td>
+<td>遥操 → 观察者，供查看候选目标。在实际控制入口判断通过后，控制节点另向 <code>/control/joint_states</code> 发布。</td>
+</tr>
+<tr>
+<td><code>/piper/{joycon,dualsense}/heartbeat</code>、<code>/piper/{joycon,dualsense}/watchdog</code></td>
+<td><code>std_msgs/msg/String</code></td>
+<td>前者由控制端发送给独立监护进程；后者发布应答。JSON 含 <code>session</code>、递增 <code>seq</code> 和 <code>stamp_ns</code>；心跳附 <code>engaged</code>，应答附健康标志。看门狗约每 40 ms 应答，处于控制态时失联超过 0.3 s 请求停止并关门。</td>
+</tr>
+<tr>
+<td><code>/chessboard_pose/pose</code>、<code>/chessboard_pose/image</code></td>
+<td><code>geometry_msgs/msg/PoseStamped</code>、<code>sensor_msgs/msg/Image</code></td>
+<td>棋盘检测器 → 求解器／复测器及 RQt。位姿在相机坐标系下表达；图像供操作者检查角点和棋盘方向。</td>
+</tr>
+<tr>
+<td><code>/feedback/leader_joint_states</code></td>
+<td><code>sensor_msgs/msg/JointState</code></td>
+<td>驱动的主臂关节反馈入口，实际发布依赖底层反馈；当前采集取 <code>/feedback/joint_states</code>。</td>
+</tr>
+<tr>
+<td><code>/control/move_p</code>、<code>/control/move_l</code>、<code>/control/move_c</code></td>
+<td>前两者为 <code>geometry_msgs/msg/PoseStamped</code>，第三者为 <code>geometry_msgs/msg/PoseArray</code></td>
+<td>驱动支持位姿目标、直线运动和圆弧位姿组。</td>
+</tr>
+<tr>
+<td><code>/control/move_cpv</code>、<code>/control/move_mit</code></td>
+<td><code>sensor_msgs/msg/JointState</code>、<code>agx_arm_msgs/msg/MoveMITMsg</code></td>
+<td>前者按 SDK 的 <code>move_cpv_pos</code> 能力创建。后者传关节编号、期望位置、速度、位置与速度增益、力矩数组。</td>
+</tr>
+<tr>
+<td><code>/control/hand</code>、<code>/control/hand_position_time</code>、<code>/feedback/hand_status</code></td>
+<td><code>agx_arm_msgs/msg/HandCmd</code>、<code>agx_arm_msgs/msg/HandPositionTimeCmd</code>、<code>diagnostic_msgs/msg/DiagnosticArray</code></td>
+<td>上游 Revo2 灵巧手分支才创建。现场使用的 AGX 平行夹爪通过标准 JointState 传开度。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>消息量的单位。</strong> 上述数字按去重的话题名统计。若关心链路负载，按默认双 RGB8 加一路 16UC1、无行填充估算，图像载荷为 <code>640 × 480 × (3 + 3 + 2) × 30 = 73,728,000</code> 字节/秒，约 70.3 MiB/s。该值描述三路 ROS 原始图像的理论载荷；USB 上 C960 使用 MJPEG，磁盘上 RGB 编入 MP4，网络、DDS 封装和订阅者复制各有额外开销。15 Hz 表示每秒生成 15 行训练样本。累计收到了多少条消息，应读取具体 bag 的逐话题计数，或使用 recorder 留下的事件与时间戳。</p>
+<p><strong>旧 bag 的额外相机接口。</strong> 早期导出器还识别 <code>/piper/wrist/aligned_depth_to_color/image_raw</code> 及其 <code>camera_info</code>（<code>sensor_msgs/msg/Image</code>、<code>sensor_msgs/msg/CameraInfo</code>），以及 <code>/piper/wrist/extrinsics/depth_to_color</code>（<code>realsense2_camera_msgs/msg/Extrinsics</code>）。这些数据取决于录制时的驱动配置。当前 compact 在线订阅原始深度和 <code>/tf_static</code>，统计 13 个输入时只计实际创建的订阅。</p>
+<h3 id="ros-services">服务、时序与进程间通信</h3>
+<table>
+<thead>
+<tr>
+<th>服务端</th>
+<th>服务名及类型</th>
+<th>谁调用、做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AgileX 驱动</td>
+<td><code>/enable_agx_arm</code>、<code>/control_enable</code> 均为 <code>std_srvs/srv/SetBool</code></td>
+<td>prepare 可请求机械臂使能；遥操、回零或看门狗按需开关外部控制门。驱动是否接受运动命令与六轴是否使能是两项独立状态。</td>
+</tr>
+<tr>
+<td>AgileX 驱动</td>
+<td><code>/emergency_stop</code>、<code>/move_home</code> 均为 <code>std_srvs/srv/Empty</code>；<code>/switch_can_mode</code> 为 <code>std_srvs/srv/Trigger</code></td>
+<td>服务分别请求软件停止、驱动回零、PiPER 模式切换；Joy-Con 的慢速回零有独立受监护的目标生成过程。某些固件还创建 <code>/exit_teach_mode</code>（<code>std_srvs/srv/Empty</code>）。故 PiPER 分支有 5 个固定业务服务，另有 1 个依固件创建的服务。</td>
+</tr>
+<tr>
+<td>参数服务</td>
+<td><code>/agx_arm_ctrl_single_node/get_parameters</code>、<code>/piper/wrist/get_parameters</code>（<code>rcl_interfaces/srv/GetParameters</code>）、<code>/piper/wrist/set_parameters</code>（<code>rcl_interfaces/srv/SetParameters</code>）</td>
+<td>控制端读取驱动配置；Joy-Con v3 自动拉起 D405 时传入 <code>initial_reset:=false</code>，避免每次录制重新枚举 USB 设备。采集前同时检查 ROS 发布端和本机独立的 <code>/piper/wrist</code> 驱动进程；发现已有驱动时先复用，USB 重连时也避免重复启动。若提示复用失败，先在原相机终端按 Ctrl+C 结束旧 launch，再运行 joyrecord。腕部设置节点等参数可读后才写曝光与增益并回读。若提示腕部参数尚不可读，请检查该会话的 <code>wrist_camera.log</code>。C960 的设备级控件由 launch 调用 V4L2 设置。</td>
+</tr>
+<tr>
+<td>C960 服务及本机 RTC 服务</td>
+<td><code>/piper/global/c960/set_camera_info</code>（<code>sensor_msgs/srv/SetCameraInfo</code>）；<code>/piper/rtc/stop</code>（<code>std_srvs/srv/Empty</code>）</td>
+<td>前者为 C960 内参标定脚本的服务重映射目标；后者由本机策略客户端提供，接受现场停止请求。</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>采集 QoS。</strong> Joy-Con v3 录制时，C960 全局 RGB、D405 腕部 RGB 和原始深度的图像订阅均采用 <code>RELIABLE</code>、<code>KEEP_LAST</code>、队列深度 16。腕部启动文件把 RealSense 的 <code>color_qos</code> 和 <code>depth_qos</code> 设为 <code>DEFAULT</code>（可靠发布）。复用已运行的 D405 时，准备程序从 ROS 图读取两路实际发布者的可靠性，写入会话 <code>session.json</code> 的 <code>wrist_settings.image_publisher_qos</code>。若旧相机只提供 <code>BEST_EFFORT</code>，在原相机终端结束旧进程，用 <code>piper wrist</code> 启动后再录制。相机曝光和增益沿用采集配置。采集启动时也核对 C960 全局图像发布者的可靠性并写入 <code>session.json</code> 的 <code>global_image_publisher_qos</code>。本体传感器、相机内参及 Joy-Con 状态沿用 <code>BEST_EFFORT</code>、深度 8。三路命令订阅用 <code>RELIABLE</code>、深度 64，保留短时命令积压。静态 TF 选 <code>RELIABLE + TRANSIENT_LOCAL</code>、深度 4，晚启动的录制器可接收兼容发布者保留的静态变换。控制端的命令与心跳用 <code>RELIABLE + VOLATILE</code>、深度 1，反馈订阅则使用 <code>BEST_EFFORT</code>、深度 1。</li>
+<li><strong>三种时间配对。</strong> 棋盘检测和 C960 外参分别用 <code>message_filters.TimeSynchronizer</code> 对同一相机的图像与 CameraInfo 按消息头精确配对，队列 10。独立手眼复测用 <code>ApproximateTimeSynchronizer</code> 配棋盘与 TCP，队列 200、容差 50 ms。数据集录制采用 <code>compact_sync.Synchronizer</code>，在 15 Hz 采样点选择观测，并向过去查找已发出的命令，详细规则见<a href="#data">时间同步与动作来源</a>。</li>
+<li><strong>录制控制。</strong> 终端的 start、stop、discard 和 status 通过本地文件传递请求与应答。<code>episode_control.py</code> 从 <code>capture_status.json</code> 找到控制目录，写入带唯一标识的 <code>request_*.json</code>，等待对应的 <code>reply_*.json</code>。后台存储线程通过有界队列接收数据帧与提交事件。排查“命令已经发送但没有保存”时，应同时查看该目录、录制器进程和落盘状态。</li>
+<li><strong>跨机数据。</strong> 反馈与目标在宿主机走 ROS 2。策略观测与动作块在两台机器间走官方 LeRobot 的 Zenoh 连接；清洗后的离线数据集按目录交付。两条路径的入口和文件契约见<a href="#transfer">数据传输</a>。</li>
+</ul>
+<p><strong>D405 某些采样点没有新图像时如何定位。</strong> Joy-Con v3 录制器在现有腕部 RGB 和深度订阅回调中，把 DDS 提供的发布序号、发布时刻和接收时刻写入原有会话 <code>events.parquet</code> 的 <code>metadata_json.dds</code>；<code>header_ns</code> 是图像采样时间，<code>receive_ns</code> 是录制器开始处理消息的主机时间。停止后，<code>pi05_quality/report.json</code> 的 <code>wrist_delivery</code> 分别统计两路图像与 CameraInfo 的同时间戳配对。<code>info_without_image</code> 表示录制器收到了该帧的内参消息，却没有收到相同采样时间的图像。对于超过配对容差的相邻图像间隔，在同一发布者持续工作时，<code>skipped_sequence</code> 表示中间有已发布的图像序号未到达回调；<code>consecutive_sequence</code> 表示相邻发布序号连续，宜检查驱动为何在该采样时间段只发布了这两张图。旧会话及中间件未提供序号的间隔归入 <code>unknown_sequence</code>。更换或重启发布者、时钟跳变时应分段解读。以上计数供诊断，门禁仍使用原有阈值。</p>
+<p><strong>C960 标称 30 Hz 的边界抖动。</strong> 录制开始前的 2 秒窗与保存后的整条及 5 秒窗共用 <code>camera_timing.global_rate_window</code>。实收不足标称值时，最多容许少计一张；窗前窗后须留有实收图像，DDS 发布序号须逐帧连续，相机采样时钟须跟随标称周期。程序将各帧与均匀时间格比较，采样时刻的偏移跨度最多为四分之一帧，接收时刻的偏移跨度最多为半帧，并要求窗口外至少一张相邻图像距边界不超过四分之一帧。满足这些条件才记录 <code>verified_boundary_jitter</code>。序号跳号、重置或相机采样间隔超过 50 ms 会被拦截；缺少发布序号的历史录制无法获得边界豁免。图像过旧与重复仍分别检查。<code>stop</code> 裁定最后一个训练采样点后最多继续监听 0.2 秒，以取得右边界图像。</p>
+<h3 id="ros-cli">从终端定位一条消息</h3>
+<p><strong>从源码到可运行节点。</strong> 本机四个功能包是 <code>piper_control</code>、<code>piper_capture</code>、<code>piper_dualsense</code> 和 <code>piper_joycon</code>。修改这些包后，可在已安装依赖的宿主机用下列命令更新工作区。<code>joycon_ws/src/piper_joycon</code> 链回主工作区源码；标定求解器则位于独立的 <code>handeye_ws</code>。日常采集直接载入已有安装即可。</p>
+<pre><code class="language-bash">source /opt/ros/jazzy/setup.bash
+cd ~/pan1/agx_arm_ws
+colcon build --symlink-install --packages-select piper_control piper_capture piper_dualsense piper_joycon
+source install/setup.bash
+ros2 pkg executables piper_joycon
+ros2 pkg executables piper_dualsense
+</code></pre>
+<p><strong>按现场任务启动。</strong> <code>joydriver</code> 启动或复用机械臂驱动。单独观察双相机时，两个终端分别执行 <code>ros2 launch piper_capture wrist_existing.launch.py</code> 和 <code>ros2 launch piper_capture c960.launch.py</code>。进入标定时，<code>piper_handeye.sh</code> 负责加载标定 overlay、发现或启动棋盘检测器，再交给交互求解器。进入日常采集时，使用<a href="#capture-flow">采集章的会话命令</a>，由会话编排器发现并复用已在运行的相机。Joy-Con 执行并录制期间，主链有机械臂驱动、两相机、遥操、看门狗和录制器六个角色；启用双窗预览再增加一个节点。启动预检、参数设置和回零节点只在对应阶段出现。</p>
+
+<p>以下命令供在已经启动相应阶段的终端查看。实际节点名可从 <code>ros2 node list</code> 取得；表中含 UUID 或 PID 的名称在每次启动时变化。</p>
+<pre><code class="language-bash">source /opt/ros/jazzy/setup.bash
+source ~/pan1/agx_arm_ws/install/setup.bash
+source ~/pan1/agx_arm_ws/src/piper_capture/scripts/env.sh
+
+# 查当前 overlay 中的包及可执行程序
+ros2 pkg prefix piper_capture
+ros2 pkg executables piper_capture
+ros2 node list
+ros2 node info /piper_joycon
+ros2 topic list -t
+ros2 service list -t
+
+# 查谁在发命令、谁在收，比较端点的类型、可靠性和持久性
+ros2 topic info -v /control/joint_states
+ros2 topic info -v /piper/wrist/depth/image_rect_raw
+ros2 interface show sensor_msgs/msg/JointState
+ros2 topic echo /feedback/joint_states --once --field name
+ros2 topic echo /piper/wrist/depth/image_rect_raw --once --field encoding --qos-reliability best_effort
+
+# 查看当前终端订阅到的频率和带宽、驱动发布频率设置和腕部彩色配置
+ros2 topic hz /piper/global/image_raw
+ros2 topic bw /piper/global/image_raw
+ros2 param get /agx_arm_ctrl_single_node pub_rate
+ros2 param get /piper/wrist depth_module.color_profile
+ros2 service type /control_enable
+</code></pre>
+<p><code>hz</code>、<code>bw</code> 持续观察，按 Ctrl+C 回到提示符。遇到“看不到节点”时，先比较两个终端的 <code>ROS_DOMAIN_ID</code> 和已加载的 overlay；节点存在却收不到消息时，用 <code>topic info -v</code> 查发布者、订阅者和 QoS；有消息但录不成一条时，再查时间戳、Joy-Con 状态和录制状态文件。需要查看棋盘时运行 <code>bash ~/pan1/piper_handeye.sh --preview</code>；查看既有 MCAP 的各话题类型和消息条数用 <code>ros2 bag info /实际路径/bag</code>。</p>
+<h3 id="ros-workflows">工程入口与配套工具</h3>
+<table>
+<thead>
+<tr>
+<th>工程工作</th>
+<th>当时解决的问题与具体流程</th>
+<th>回到代码</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CAN 接线与链路诊断</td>
+<td>通过 USB 身份定位 CAN 接口，启用 1 Mbit/s，比较 <code>ip -details -statistics link</code> 的状态、ACK 错误、收发计数；内部回环定位适配器侧，固件查询定位外部链路。现场处理过接线端绝缘层妨碍铜芯接触的问题。恢复到正常模式后交给唯一的 ROS 驱动。</td>
+<td><code>piper_can_probe.sh</code>、<code>agx_arm_ros/scripts/{can_activate,diagnose_piper_can,check_piper_adapter}.sh</code>、<code>probe_piper_can.py</code>、<code>can-diagnostics/diagnosis.md</code></td>
+</tr>
+<tr>
+<td>ROS 包、依赖与操作入口</td>
+<td><code>ament_python</code> 包通过 <code>setup.py</code> 注册可执行程序，colcon 构建工作区；Jazzy underlay 后加载本机 overlay，<code>env.sh</code> 加载相机 vendor 前缀。ROS CLI 子进程使用系统 Python；LeRobot 数据读写使用相应虚拟环境。<code>joycon</code> 分派 Joy-Con 命令，<code>piper</code> 分派驱动、相机、DualSense、标定及数据工具。</td>
+<td><code>agx_arm_ws/piper_commands.bash</code>、<code>agx_arm_ws/scripts/install_shell_commands.py</code>、<code>joycon_ws/bin/joycon</code>、各包 <code>package.xml</code>、<code>setup.py</code>、<code>piper_capture/scripts/{env,setup_dataset_env}.sh</code></td>
+</tr>
+<tr>
+<td>相机专项工作</td>
+<td>D405 单帧 PNG 用于对照视场和照明；<code>piper_wrist_720p.sh</code> 提供历史 1280×720 彩色入口，采集默认 640×480。C960 调对比度可成组取样；独立调焦脚本在相机设备可独占时选取桌面 ROI，对多帧灰度图取拉普拉斯算子响应的方差，再取中位数，按得分选择焦点。</td>
+<td><code>piper_wrist_photo.sh</code>、<code>piper_wrist_720p.sh</code>、<code>piper_capture/scripts/{compare_c960_contrast,focus_c960}.py</code>、<code>c960_test/</code></td>
+</tr>
+<tr>
+<td>遥操输入、控制与故障复盘</td>
+<td>Joy-Con 的 <code>doctor</code> 和 <code>monitor</code> 用于手柄发现与 IMU 观察；DualSense 的 <code>doctor</code>、<code>pad</code> 查看环境和 evdev 按键。<code>simulate</code> 可离线运行控制逻辑。两套执行器写会话日志，DualSense 的 <code>audit</code> 汇总状态、动作范围与故障；<code>recover</code> 处理关节边界附近的小范围内移。</td>
+<td>两包的 <code>cli.py</code>、<code>piper_joycon/{hid_input,input_policy,core,kinematics,supervisor}.py</code>、<code>piper_dualsense/{linux_input,core,host,launcher,lease}.py</code>、<code>piper_dualsense/scripts/analyze_session.py</code></td>
+</tr>
+<tr>
+<td>在线录制、旧数据导出与发布</td>
+<td><code>compact-record</code> 订阅现场消息，<code>episode</code> 控制示范，<code>import-bag</code> 从已有 MCAP 进入 compact 路径；新 pi05 流程选择 v3.0。历史分步入口依次为 <code>record → inspect → export → validate → lerobot → check</code>；<code>view</code> 按样本读双路图，<code>openpi-check</code> 供旧格式适配。<code>pi05_quality</code> 针对一条新示范，<code>pi05_release</code> 合并合格示范。</td>
+<td><code>piper_capture/{compact_record,compact_sync,streaming_dataset,depth_sidecar,episode_control,episode_manage,record,export,lerobot_export,compact_check,adapter,pi05_quality,pi05_release}.py</code></td>
+</tr>
+<tr>
+<td>测试设施与交付维护</td>
+<td>输入与运动学可以用回放或内存 ROS 替身开发；独立 ROS 测试源可产生带测试前缀的相机、关节、命令和内参；离线 fixture 覆盖导出、存储与读取。源码、官方版本清单、厂商补丁及本文统一按原来的相对目录交付。</td>
+<td><code>piper_joycon/tests/</code>、<code>piper_dualsense/tests/</code>、<code>piper_capture/tests/</code>、<code>piper_tools/tests/</code>、<code>pi05_project/github/{patches,references}/</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="host">主机环境、源码和早期仿真</h2>
+<p><strong>工作空间。</strong> <code>agx_arm_ws/src/agx_arm_ros</code> 是 AgileX ROS 2 驱动、描述和 MoveIt 配置。<code>pyAgxArm/</code> 是官方 Python SDK。<code>agx_arm_ws/src/piper_control</code>、<code>piper_dualsense</code>、<code>piper_joycon</code>、<code>piper_capture</code> 是本机适配包。<code>handeye_ws</code> 提供手眼标定求解器和姿态变换依赖。<code>joycon_ws/bin/joycon</code> 汇集实际入口，<code>joycon_ws/config/defaults.bash</code> 管理默认值，命令行参数可覆盖。源码经 <code>colcon build --symlink-install</code> 构建，日常终端用 <code>source ~/pan1/joycon_ws/setup.bash</code> 载入。单独使用 <code>piper</code>／<code>pipercan</code> 系列函数时，可载入 <code>~/pan1/agx_arm_ws/piper_commands.bash</code>。</p>
+<p><strong>环境和存储。</strong> ROS 节点使用 Jazzy 的系统 Python；本机的 v3 数据处理使用 <code>agx_arm_ws/.venv-lerobot-v3/bin/python</code>。固定版本的 LeRobot 数据模块放在 <code>agx_arm_ws/vendor/</code>；旧版数据依赖与新数据模块的路径由 <code>piper_capture/scripts/setup_dataset_env.sh</code> 组织。历史上也做过系统盘卸载压力的工作：将可迁移的用户缓存和自包含文件移到 pan1，用符号链接保留原入口；例如 uv 缓存用 rsync 复制核对后切换。<code>~/.ros</code> 指向 pan1 的 <code>ros-home</code>，采集和模型数据缓存通过环境变量指定。迁移清单和回退依据在 <code>migrations/</code>，数据默认位置在 <code>piper_data/</code>。移动到另一台机器时需调整绝对工作路径、设备标识以及本机 ROS 和虚拟环境前缀。</p>
+<p><strong>早期建模。</strong> <code>mujoco_menagerie/agilex_piper/</code> 提供本体模型和网格，本机实验使用 <code>myscene.xml</code>、<code>piper_camera.xml</code> 及 <code>piper_mu/scripts/</code>。脚本经 <code>mujoco.MjModel.from_xml_path</code> 创建模型，<code>MjData</code> 存状态，按 home 关键帧初始化；<code>mj_forward</code> 更新运动学，<code>mj_step</code> 推进动力学。用 <code>axis.py record/replay</code> 顺序驱动六轴与夹爪，按执行器范围裁剪目标，将控制序列和初态保存为 NumPy NPZ，复现时恢复初态再按原序列推进。<code>acquire_picture.py</code> 用 <code>mujoco.Renderer</code> 切换 <code>external_camera</code> 和 <code>wrist_camera</code>，以 Pillow 写图。这里的轨迹和合成图像服务于机构、关节方向和视角实验。早期 <code>ros2_self/src/robot_learning</code> 留有 ROS 节点骨架，正式反馈和相机订阅位于 <code>piper_capture</code> 等包。</p>
+<h2 id="arm">机械臂接入、运动和控制权</h2>
+<ol>
+<li><strong>建立 CAN 链路。</strong> <code>pipercan</code> 封装官方 <code>can_activate.sh</code>，默认建立 1,000,000 bit/s 的 <code>can0</code>。现场可用 <code>ip -details -statistics link show can0</code> 看速率、错误状态和收发计数，用 <code>candump</code> 看反馈帧，<code>piper_can_probe.sh</code> 调本机诊断脚本。USB 接口选择、激活失败的返回值和只读诊断已整理为上游驱动补丁。</li>
+<li><strong>启动唯一驱动。</strong> <code>joydriver</code> 调 <code>piper_tools/start_driver.sh</code>。它查看已有节点、关节反馈发布者和 CAN 接收者，再启动或复用 <code>/agx_arm_ctrl_single_node</code>。新启动时 <code>auto_enable=false</code>；Joy-Con 入口默认驱动速度百分比 25，通用 <code>piperstart</code> 默认 10。该参数与遥操软件的 <code>--speed</code> 倍率分别生效。</li>
+<li><strong>准备。</strong> <code>joystatus</code> 读取当前姿态与诊断；<code>joyprepare --execute</code> 检查参数、静止状态、反馈新鲜度及控制源，执行使能并以当前位置保持。结束拖动示教后，<code>joyrecord</code>／<code>joycon init --execute</code> 通过 <code>/switch_can_mode</code> 请求切回 CAN 并等待新反馈。<code>/enable_agx_arm</code> 负责使能，<code>/control_enable</code> 管理外部控制门，<code>/emergency_stop</code> 发起软件停止。HOME 软件停止依赖驱动和通信，现场物理急停是独立装置。</li>
+<li><strong>发命令和取反馈。</strong> 驱动接收 <code>/control/joint_states</code> 的 <code>sensor_msgs/msg/JointState</code>。按名称取 <code>/feedback/joint_states</code> 的实测关节和夹爪值；<code>/feedback/tcp_pose</code> 提供基座下 TCP 的 <code>PoseStamped</code>；arm、motor、gripper 诊断提供模式、使能和故障。统一顺序为 joint1…joint6（rad）、gripper（两指开口宽度，m）。范围、夹爪力及来源依据见 <code>piper_tools/piper_model.json</code>；本机配置的夹爪物理范围为 0–0.1 m，常用张开目标为 0.07 m。</li>
+<li><strong>人工点动与准备姿态。</strong> <code>piper_tools/piper_cli.py</code> 提供 status、jog、gripper；<code>movejoint.py</code> 和 <code>piper_control/move_joint.py</code> 保留较早的单轴相对点动入口。日常复位用 <code>joyhome</code> 预览，<code>joyhome --execute</code> 按限速回六轴零角、保持夹爪；<code>joycon init --execute</code> 设置有界的随机起始姿态，可用 <code>--seed</code> 重现。启动采集默认从当前位置接管，可显式请求采前回零。</li>
+<li><strong>独占和失效处理。</strong> supervisor 以 <code>fcntl.flock</code> 协调 Joy-Con、DualSense 和远程客户端；检查 ROS 发布者、驱动订阅者及服务，防止并发控制。独立 watchdog 识别会话和递增心跳序号，控制已接管且心跳超过 0.3 s 时请求停止并关门。软件同时限制关节位置、速度、加速度、目标超前量及反馈偏差。控制锁与数据集写锁属于两套资源，解除写锁不会解除电机保护。</li>
+</ol>
+<h2 id="camera-streams">双相机采集和画质调整</h2>
+<table>
+<thead>
+<tr>
+<th>设备</th>
+<th>采集路径</th>
+<th>本机设置与用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>腕部 Intel RealSense D405</td>
+<td>librealsense → <code>realsense2_camera</code> → <code>/piper/wrist/color/image_raw</code>、<code>/piper/wrist/depth/image_rect_raw</code> 及各自 CameraInfo</td>
+<td>默认彩色与深度均启用，640×480×30。D405 的彩色 profile 为 <code>depth_module.color_profile</code>，曝光 30000 µs，增益 48，关闭自动曝光。新建节点经 launch 设置，复用节点经 ROS 参数服务设置并回读。</td>
+</tr>
+<tr>
+<td>固定 EMEET C960 4K</td>
+<td>持久 USB by-id → Linux Video4Linux2 → <code>usb_cam</code> → <code>/piper/global/image_raw</code>、<code>/piper/global/camera_info</code></td>
+<td>当前采集配置 640×480、30 Hz、mmap、MJPEG 解码为 RGB。根据 <code>v4l2-ctl --list-ctrls</code> 枚举实际 UVC 名，锁定曝光、对焦和白平衡、回读确认。保留设备调好的曝光 30（100 µs/单位）、增益 0、焦点 400、白平衡 5000。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>腕部提亮与深度分别处理。</strong> 彩色路径由 OpenCV GaussianBlur 提取局部暗细节，结合加权对比度和指数 0.50 的查找表提升暗部、中间调。预览、写盘和远程客户端复用 <code>enhance_wrist_rgb</code>。深度按 ROS <code>16UC1</code> 解码，处理行步长和字节序，保持原始整数；按留存的 <code>depth_scale_m</code> 换算为米。当前支持的 RealSense ROS 4.58.4 包装层输出毫米。原始深度与彩色属于各自光学坐标系，三维投影时须使用对应内参和两者间变换。</p>
+<p><strong>C960 的两项工程处理。</strong> 本机为 usb_cam 0.8.1 修正了墙钟到微秒时间戳的单位换算，避免相机重启时引入可变时间偏差；另用相机子进程专用的 <code>v4l2-ctl</code> 包装器翻译旧控制名，例如 <code>exposure_auto</code> 和 <code>exposure_absolute</code>。若设备支持动态曝光帧率则禁用它。调焦工具 <code>focus_c960.py</code> 用灰度图的 Laplacian 方差比较清晰度，<code>compare_c960_contrast.py</code> 和历史画面网格用于比对画质。每条示范仍按实际收到的唯一时间戳检查帧率。已配置的帧率与现场持续实收率要分别判断。</p>
+<h2 id="calibration">手眼标定、相机内参与固定相机外参</h2>
+<p>记 <code>T_A_B</code> 为把 <strong>B 坐标系中的点换算到 A 坐标系</strong> 的刚体变换，<code>p_A = R_A_B · p_B + t_A_B</code>。TCP 是驱动反馈的工具中心点。标定代码采用米和四元数 <code>[x,y,z,w]</code>；毫米只用于便于阅读的结果展示。用于遥操的 URDF 工具偏移和标定使用的驱动 TCP 在接入三维任务时须核对。</p>
+<h3 id="d405">D405 眼在手上</h3>
+<ul>
+<li><strong>准备。</strong> 将 12×9 方格的棋盘固定在桌面，形成 11×8 个内角点，历史实物方格边长 0.010 m。<code>PIPER_CHESSBOARD_SQUARE_M</code> 对应实际格长。启动驱动和腕部相机；历史标定使用 1280×720 彩色图，可用 <code>bash ~/pan1/piper_wrist_720p.sh</code> 单独启动该模式。需要留原图时运行 <code>bash ~/pan1/piper_wrist_photo.sh</code>，PNG 写入 <code>piper_data/wrist_snapshots/</code>。</li>
+<li><strong>从像素得到棋盘位姿。</strong> <code>chessboard_pose.py</code> 接收彩色 Image 与匹配的 CameraInfo，检查尺寸、坐标系、相机矩阵 K 和畸变系数 D。以已知格长生成平面三维点，调用 OpenCV <code>findChessboardCornersSBWithMeta</code>；回退路径为 <code>findChessboardCorners</code> 加 <code>cornerSubPix</code>。利用棋盘明暗信息统一角点方向，再由 <code>solvePnP(..., SOLVEPNP_ITERATIVE)</code> 求棋盘到彩色光学系的旋转和平移，<code>Rodrigues</code> 转换旋转表示，<code>projectPoints</code> 回投计算角点像素残差。输出 <code>/chessboard_pose/pose</code>，可叠加角点与坐标轴预览。</li>
+<li><strong>估计外参。</strong> <code>bash ~/pan1/piper_handeye.sh --preview</code> 同时使用 <code>/feedback/tcp_pose</code> 与棋盘位姿。操作者从不同方向、距离和倾角观察固定棋盘，每次停稳后按回车，等两路均显示采样成功再移动。当前启动脚本要求至少 30 组，输入 <code>q</code> 触发求解。官方 <code>handeye_calibration_ros/agx_arm_calibration</code> 将成组位姿交给 OpenCV <code>calibrateHandEye</code>，使用默认 Tsai–Lenz 方法，求解刚体运动关系 <code>AX = XB</code>。输出 <code>T_TCP_D405color</code>，保存为 <code>piper_data/calibration/d405_chessboard/*_calibration.json</code>。对应算法接口见 <a href="https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html">OpenCV calib3d</a>。</li>
+<li><strong>独立复测。</strong> <code>bash ~/pan1/piper_handeye.sh --check</code> 读取选定目录最新标定文件。另采 8 个姿态，<code>message_filters.ApproximateTimeSynchronizer</code> 配对棋盘与 TCP（50 ms 容差）。计算每组 <code>T_base_board = T_base_TCP × T_TCP_D405color × T_D405color_board</code>。棋盘固定时，这些结果应指向同一位置；报告记录基座下棋盘位姿、姿态跨度以及组间平移和转角差，输出 <code>*_check_*.json</code>。</li>
+</ul>
+<h3 id="c960">C960 固定相机</h3>
+<ol>
+<li><strong>内参。</strong> 在选定分辨率启动相机，检查 <code>CameraInfo</code>。现场脚本 <code>bash ~/pan1/piper_c960_calibrate.sh --camera</code> 传入 <code>c960_intrinsics.yaml</code> 的 URL，<code>--view</code> 查看原始画面，<code>--intrinsics</code> 打开 ROS <code>camera_calibration/cameracalibrator</code> 的单目标定。用已知格长的同一棋盘覆盖画面不同区域、尺度和倾角，保存该相机模式对应的相机矩阵和畸变参数。2026-11-24 的历史外参采用公开的 eMeet C960 <strong>1280×720 参考内参</strong>，记录指出 4K 子型号匹配待核实。现行 640×480 采集若用于几何测量，应提供该设备、该模式的内参。</li>
+<li><strong>外参。</strong> 保持棋盘与基座相对位置固定。先从当次腕部复测中取得 <code>T_base_board</code>（平移取均值，旋转用 SciPy <code>Rotation.mean</code>），再运行 <code>bash ~/pan1/piper_c960_calibrate.sh --extrinsics</code>。让全局相机看到整板，按回车取一帧，PnP 求出 <code>T_C960_board</code>。程序计算 <code>T_base_C960 = T_base_board × inverse(T_C960_board)</code>。保存 <code>piper_data/calibration/c960/*_c960_extrinsics.json</code>，同时写入相机帧名、尺寸、参考复测文件和重投影残差。</li>
+<li><strong>接到任务。</strong> 腕部测得的三维点先乘 <code>T_TCP_D405color</code>，再乘采样时刻的 <code>T_base_TCP</code>；用固定相机测得的三维点可直接乘 <code>T_base_C960</code>。单个 C960 RGB 像素只确定一条射线，恢复三维点还需尺度、已知平面或其他深度信息。棋盘移动需重取参考，支架或 TCP 定义变化需复核外参。</li>
+</ol>
+<p><strong>现场资料位置。</strong> 11 月 24 日的 D405 和 C960 成果、坐标定义与安装记录保存在宿主机根目录的 <code>Piper_D405_手眼标定实施与复测记录.docx</code>。其中记录的腕部外参平移为 (−0.077516, 0.010233, 0.039157) m，C960 光心在基座下为 (0.898902, −0.089184, 0.283700) m。当前工作区默认 <code>piper_data/calibration/</code> 目录未找到；上述数值标识历史安装，复用时应取匹配安装状态的完整 JSON/YAML，或用上述流程重新生成。</p>
+<h2 id="teleop">遥操作、姿态估计和 IK</h2>
+<h3 id="dualsense">DualSense 关节遥操作</h3>
+<p>第一版控制把手柄轴直接映射到六个关节和夹爪。Linux evdev 通过 /dev/input/eventN 读取 Sony 手柄事件。轴值经过中心死区、方向映射、速度和加速度限制，在 50 Hz 循环中积分成绝对位置目标。<code>Options</code> 解锁，按住 L1 并回中摇杆后可操作，松开 L1 保持，R1 精调。左摇杆对应 J1/J2，右摇杆对应 J4/J5，十字键对应 J3/J6，R2/L2 控制夹爪张开／闭合。Circle／PS 触发软件停止。<code>piperdoctor</code>、<code>piperstatus</code>、<code>piperprepare -x</code>、<code>piperteleop -x</code> 分别负责检查、状态、准备和运行。<code>piper_dualsense.host.HostRos</code>、控制锁、看门狗和 <code>CaptureSession</code> 后来被 Joy-Con 流程复用。旧记录模式可经 <code>piperrecord</code> 选择，当前 pi05 日常采集入口为 <code>joyrecord</code>。</p>
+<h3 id="joy-con">右 Joy-Con 笛卡尔遥操作</h3>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>算法、实现和现场含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>识别和标定手柄</td>
+<td>Linux <code>hid-nintendo</code> 和 <code>/dev/hidraw*</code>，按设备身份选右手柄，读取 Nintendo 0x30 报告。放平或稳定握住约 2 秒并松开所有按钮；估计陀螺仪零偏、重力参考和摇杆中心。后台读线程保留最新报告序号、时间及丢报间隔。</td>
+</tr>
+<tr>
+<td>估计相对姿态</td>
+<td>每包 3 组 IMU 样本，按约 5 ms 步长进行去偏角速度积分。用 SciPy <code>Rotation.from_rotvec</code> 累乘旋转，接近 1 g 时以实测和预测重力的叉积作倾角修正，静止时缓慢更新零偏。平移由摇杆和按键给出，加速度只参与姿态估计。</td>
+</tr>
+<tr>
+<td>把输入变成末端任务</td>
+<td>按 + 解锁，按住 ZR 建立手柄与机械臂初始参考，约 0.3 s 接管缓冲。摇杆控制平移，主动转柄请求相对姿态。手向坐标可选 hand/base，初始前向可选 arm/tool。X/B 沿基座 X，R／按下摇杆升降，SL/SR 单独转 J6，Y 精调。默认 <code>free</code> 允许纯平移时自然改变朝向；<code>hold</code> 要求维持朝向。</td>
+</tr>
+<tr>
+<td>PiPER 专用运动学</td>
+<td>从本机 URDF 读取 base_link 到 link6 的关节轴和原点，加工具偏移（默认 Z 为 0.1425 m）。串联齐次变换做正运动学；位置用叉积计算几何雅可比，旋转误差用 SO(3) 对数映射。在线 <code>PiperKinematics.servo_step</code> 在每个周期求有界关节增量，用 NumPy SVD 做选择性阻尼、SciPy <code>lsq_linear(method='bvls')</code> 做有界最小二乘，兼顾任务误差、连续性和限位。控制器按反馈、上一步目标、速度及加速度约束可下发步长。</td>
+</tr>
+<tr>
+<td>转腕与抓取</td>
+<td>ZR 笛卡尔模式采用腕部中心支点，纯转腕时指尖会沿弧线移动。约束不满足时保持六轴并给出原因。单击 A 切换夹爪目标，松开后维持目标；再按可在行程中反向。解锁或输入恢复后的第一次按 A，实测开度达到设定张开宽度一半则闭合，否则张开。默认端点 0 和 70 mm、分界 35 mm。夹爪保留自己的速度／加速度限制。</td>
+</tr>
+<tr>
+<td>中断处理</td>
+<td>原始输入停顿超过 150 ms 先保持，松开按键并居中后重新建立参考；持续断报默认 30 s 进入故障。另一个独立的 0.3 s 进程心跳监护负责控制进程失联。+ 可重新锁定，HOME 软件急停。</td>
+</tr>
+</tbody>
+</table>
+<p>本机实现位于 <code>agx_arm_ws/src/piper_joycon/piper_joycon/{hid_input,core,kinematics,ros_node,supervisor}.py</code>。box2ai-robotics 的 joycon-robotics 提供手柄操作参考，rebot-joycon 提供“末端需求 → IK → 关节目标”的参考；本机使用 PiPER 模型和自有控制器。曾讨论的 TCP 指尖支点、Pinocchio + Pink 差分 IK、MoveIt Servo 属于后续选型。当前运行的是上表中的有界求解器。<a href="https://github.com/box2ai-robotics/joycon-robotics">Joy-Con 参考实现</a> · <a href="https://github.com/box2ai-robotics/rebot-joycon">rebot-joycon</a></p>
+<h2 id="capture-flow">每条示范怎么采、怎么结束</h2>
+<p>每个用于 Joy-Con 的终端先执行 <code>source ~/pan1/joycon_ws/setup.bash</code>。以下命令按工位操作次序分开执行；终端 1 的驱动在整批示范期间可持续运行。</p>
+<table>
+<thead>
+<tr>
+<th>时机</th>
+<th>操作</th>
+<th>产物或状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>终端 1，接通设备</td>
+<td>如需激活 CAN，载入 <code>agx_arm_ws/piper_commands.bash</code>，执行 <code>pipercan</code>；启动 <code>joydriver</code></td>
+<td>唯一驱动和反馈话题</td>
+</tr>
+<tr>
+<td>终端 2，准备</td>
+<td><code>joystatus</code> 查看反馈，<code>joyprepare --execute</code> 使能并保持；<code>joyrecord --execute --task 'put the green block into the brown container'</code></td>
+<td>从当前位置接管，创建独立会话，按需启动或复用相机，等待彩色、深度和状态数据，打开预览</td>
+</tr>
+<tr>
+<td>手柄就绪</td>
+<td>静置标定，看到就绪提示后按 + 解锁；等待实际关节与夹爪目标可用</td>
+<td>手柄可以控制，录制器处于等待开始状态</td>
+</tr>
+<tr>
+<td>终端 3，开始</td>
+<td><code>joycon episode start</code>；要改本条指令可加 <code>--task 'pick up the blue cube'</code></td>
+<td>新请求 UUID 建立示范边界。在最近一个完整 2 秒窗口按下述标称 30 Hz 规则检查全局图像</td>
+</tr>
+<tr>
+<td>执行任务</td>
+<td>操作摇杆、ZR 和 A；<code>joycon episode status</code> 看简短状态，<code>--json</code> 看帧率、队列和具体问题</td>
+<td>连续积累观测、控制和时间来源</td>
+</tr>
+<tr>
+<td>保存或作废</td>
+<td>松开运动输入；<code>joycon episode stop</code> 提交原始示范，录完一批后执行 <code>joycon episode clean</code>。<code>--result</code> 表示最终结果（默认 success），<code>--label</code> 可给整条示范添加自由文本标注。例如首次抓空、重抓成功用 <code>joycon episode stop --label regrasp</code>；重抓后仍失败用 <code>joycon episode stop --result failure --label regrasp</code>。这两种情况沿用 start 时的英文任务。标注写入原始 manifest、清洗与汇总报告以及导出集的 <code>meta/episodes/</code>；<code>joycon episode discard</code> 放弃当前尝试</td>
+<td>保存或丢弃后本次遥操作退出。Ctrl+C 或 HOME 用于中断，保存用 stop。下一条重新启动 joyrecord</td>
+</tr>
+<tr>
+<td>收尾</td>
+<td>等待原始保存完成即可开始下一条；<code>joycon episode list</code> 列出已提交示范</td>
+<td>每条保留原始数据，合格时另有训练版本</td>
+</tr>
+</tbody>
+</table>
+<p>当 <code>--dataset</code> 自定义时，录制和同次 episode 命令使用同一路径。默认新原始集合是 <code>piper_data/datasets/piper_pi05_capture</code>，会话在 <code>piper_data/joycon/&lt;会话名&gt;/</code>。历史测试集合 <code>piper_data/datasets/piper_vla_v2_test/lerobot</code> 是此前数据，其名中的 v2 是集合名，磁盘格式由 <code>meta/info.json</code> 决定。历史数据不会因此获得后来新增的深度帧、提亮设置或新夹爪语义。</p>
+<h3 id="_1">进程、线程与进程间消息</h3>
+<p><code>joycon_ws/bin/joycon</code> 组装参数，Python supervisor 持有共享控制锁；由 <code>JoyConCapture/CaptureSession</code> 启动录制器、预览以及缺失的相机，再启动独立 watchdog 和控制子进程。<code>episode</code> 命令只把 start、stop、discard、status 写为带唯一令牌的本地请求文件，等待录制器回执，可从另一终端控制示范边界。关节运动命令始终由实际控制进程发布。</p>
+<p><code>compact_record.StorageWorker</code> 将同步采样和磁盘编码解耦。一个 FIFO 保持事件、数据帧、提交及丢弃的顺序；信号量限制未写入的帧，默认帧队列预算 32。后台线程编码视频、写表和落盘。写入过程有独占 <code>.writer.lock</code>、待提交目录与 manifest 状态；stop 刷新编码器并提交，discard 清理当前未提交片段。调用方读会话状态和返回码，终端仅显示操作者所需的阶段、异常和保存位置。</p>
+<h2 id="data">时间同步、动作来源与磁盘契约</h2>
+<p><strong>在线同步。</strong> 每条传入消息记录 <code>header_ns</code> 和主机 <code>receive_ns</code>，采用的配对时间另存 <code>matched_ns</code>。默认检查消息头与主机时钟是否可比；初始允许的时钟差为 1000 ms。在 15 Hz 栅格的每个 tick，实时流程从有界缓冲区选择不晚于该 tick 的最新有效观测，匹配已实际发布的臂部和夹爪绝对目标。两部分指令可以来自不同消息，因此分别保留话题、时间戳和相对偏移。对图像检查重复头、陈旧和断流；深度只有在时差和唯一性满足时才保存像素。默认观测配对容差为 50 ms。跨时钟或显式使用到达时间时，应结合来源记录解释延迟；这套同步属于软件时间对齐。</p>
+<table>
+<thead>
+<tr>
+<th>v3 字段或附属记录</th>
+<th>维度／单位</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>observation.state</code></td>
+<td>float32[7]，rad×6、m×1</td>
+<td>反馈中按 joint1 到 joint6、gripper 重排的实测绝对位置</td>
+</tr>
+<tr>
+<td><code>action</code></td>
+<td>float32[7]，同一顺序及单位</td>
+<td>该时刻已经发出的绝对关节与夹爪目标；原始命令来源可追溯</td>
+</tr>
+<tr>
+<td><code>observation.joint_velocity</code>、<code>observation.ee_pose</code></td>
+<td>六轴速度；三维位置和四元数</td>
+<td>辅助分析运动与 TCP，保留反馈坐标系</td>
+</tr>
+<tr>
+<td><code>observation.images.global</code>、<code>observation.images.wrist</code></td>
+<td>640×480 RGB，15 Hz</td>
+<td>分别指固定全景和腕部。v3 元数据按 H,W,C，官方加载器返回的图像张量按 C,H,W</td>
+</tr>
+<tr>
+<td><code>task</code>、episode 的 <code>result</code></td>
+<td>英文文本</td>
+<td>规范化任务指令并存入任务表，逐行关联 task_index；操作员填写的结果在原始 manifest。质量通过和任务成功是两个独立属性</td>
+</tr>
+<tr>
+<td><code>depth/index.parquet</code></td>
+<td>每个 RGB 样本一行</td>
+<td>episode／帧号、有效性、PNG 路径、标定 ID、tick 和原始 ROS 时间戳。缺帧写明原因，保留索引位置</td>
+</tr>
+</tbody>
+</table>
+<p><strong>原始集合的阅读方法。</strong> 先由 <code>manifest.json</code> 找 episode 编号、任务和结果，再从 <code>lerobot/meta/episodes/</code> 取行范围及两路各自的视频分片、起止时间。多条 episode 能共享同一视频或 Parquet 分片，文件名与 episode 编号并非逐一对应。标准 v3 根是 <code>lerobot/</code>，<code>meta/info.json</code> 描述特征和路径，<code>meta/tasks.parquet</code> 映射任务，<code>data/</code> 为数值 Parquet，<code>videos/</code> 为 MP4。官方 LeRobot 元数据 API 管理索引和偏移；本机使用 PyAV、FFmpeg/libx264 流式编码 H.264（原始默认 CRF 20、veryfast、YUV420P），PyArrow 写附属 Parquet，Pillow 保存 16 位深度 PNG。原始集合根的 <code>depth/calibration/</code> 存尺度及标定，<code>provenance/episode_*.parquet</code> 可将每帧追到 ROS 消息，<code>provenance/sessions/</code> 保留事件。会话目录另有 <code>session.json</code>、<code>compact_status.json</code>、<code>capture.log</code> 和 <code>joycon_logs/</code>。</p>
+<h2 id="quality">清洗、门禁与发布</h2>
+<ol>
+<li><strong>定位新示范。</strong> <code>piper_capture.pi05_quality</code> 由 <code>joycon episode clean</code> 在整批采集结束后调用。<code>episode stop</code> 只提交原始示范，下一条可继续采集。默认按当前原始集合的 manifest 编号处理待清洗示范，跳过已有的合格导出和已明确拒绝的示范；可用 <code>joycon episode clean 0 2</code> 指定编号或重试未通过的示范。自定义集合请加采集时的 <code>--dataset</code>，旧会话若用了自定义会话根，再加 <code>--save-dir</code>。一条未通过，继续处理余下示范。终端末尾列出本批未清洗成功的 episode 编号，包括此前未通过和处理出错的示范。以各条的 request_id 在原始集合内定位唯一 episode，按实际数据分片读取，检查行数、时间格、维度、顺序、单位、命令时间与数值有限性。处理在会话临时目录进行。</li>
+<li><strong>裁剪。</strong> 按相邻实测状态比较，任一关节位移超过 0.001 rad 或夹爪变化超过 0.0002 m 视为运动。仅裁首尾连续静止区，各保留最多 8 个采样间隔（15 Hz 时约 0.53 s）。保留任务中间有意义的停顿；全静止示范不发布。根据同一半开区间切数值表、两路视频和深度索引，重置 episode、frame_index、全局索引和数据时间。FFmpeg 在原分片偏移处解码，用 libx264 编码为 H.264 High（profile_idc 100）、YUV420P、CRF 20，GOP 最长 15 帧，关闭 B 帧，用 <code>+faststart</code> 将 moov 移到 mdat 之前；深度 PNG 逐帧复制，原 ROS 时间和标定随行保留。</li>
+<li><strong>重算统计。</strong> 针对裁剪后的数值列调用官方 LeRobot v0.4.4 <code>augment_dataset_quantile_stats.process_single_episode</code>，检查 state/action 各七维的 q01、q10、q50、q90、q99 全部有序、有限，供 pi05 的 QUANTILES 归一化使用。按实际解码的两路视频，每帧在横纵方向各隔 4 像素采样 RGB，以官方 <code>RunningQuantileStats</code> 计算 0–1 范围的逐通道统计。</li>
+<li><strong>判断门禁。</strong> 检查 0 NaN/Inf、深度索引及有效帧。<code>cameras.{global,wrist}.video_gate</code> 从成品读取编码、profile、像素格式、moov 位置，逐帧检查 15 Hz 时间格、episode 首帧为关键帧、最长 GOP（含末段）≤15、B 帧数为 0，并比对解码帧数和 Parquet 行数；把各自由度的绝对误差除以其允许行程，比较同一批 <code>action[t]</code> 到前一帧、当前帧和下一帧 state 的 MAE，要求下一帧误差同时更小。该指标用于识别整体错位。默认总静止比例上限 40%，stale 和 repeated 各上限 1%，各通道均值范围 0.12–0.88、标准差范围 0.04–0.45。C960 检查整条示范以及每个完整 5 秒窗口，保留实际帧数与实收 Hz；整条和各窗口均通过才发布。<code>cameras.global.rate_gate</code> 记录判据、边界抖动窗口数和首个拒绝原因。阈值位于 <code>pi05_quality.py</code>，报告列明具体原因。</li>
+<li><strong>交付。</strong> 会话内 <code>pi05_quality/report.json</code> 记录保留区间、同步与门禁；通过时生成 <code>pi05_quality/lerobot/</code>。平级的 <code>pi05_quality/depth/</code> 保存按裁剪后 episode 和帧号重建的索引、16 位 PNG 和标定，标准策略使用双 RGB 和 state。未通过时，原始示范仍可追溯。多会话合并用 <code>pi05_release</code>，显式选择合格的会话，按输入顺序编号，每个 episode 每路视频各占一个分片并从第 0 帧关键帧开始。发布程序复查复制后的视频、重建任务表和全局索引、合并深度与标定，使用官方 <code>RunningQuantileStats</code> 从全部已重编号的数值行与两路解码 RGB 采样重算全发布集的统计及五档分位数。<code>--output</code> 下包含 <code>lerobot/</code>、<code>depth/</code> 和逐 episode 的 <code>report.json</code>。旧版已合格会话可先用同一 Python 环境执行 <code>python -m piper_capture.pi05_quality 会话路径</code> 从原始集合重导，再选入汇总。</li>
+</ol>
+<p>下例中的三个数据路径由操作员填为实际两条会话及一个新的输出目录。发布程序要求目标尚未存在。</p>
+<pre><code class="language-bash">source ~/pan1/joycon_ws/setup.bash
+ws=&quot;$HOME/pan1/agx_arm_ws&quot;
+&quot;$ws/.venv-lerobot-v3/bin/python&quot; -m piper_capture.pi05_release \
+  &quot;$SESSION_A&quot; &quot;$SESSION_B&quot; --repo-id local/piper_pi05 --output &quot;$NEW_RELEASE_DIR&quot;
+</code></pre>
+<p><strong>补录与误录处理。</strong> 当次尚未提交时用 discard；若要移除已提交的错误 episode，<code>joycon episode delete 编号</code> 先显示计划，<code>--apply</code> 才执行。删除前按原始集合路径与 request_id 核对关联会话。执行时只把所删的原始示范备份到同级 <code>&lt;集合名&gt;.deleted-episodes/episode_原编号_唯一标识/</code>，其中 <code>lerobot/</code> 包含单条的数值和双路视频，<code>depth/</code> 保存相应深度与标定，<code>provenance/</code> 保存来源记录，<code>deleted.json</code> 记录原编号和采集 ID。其余示范在临时目录中重建索引，原子切换后自动清理旧目录；若在切换后中断，再次运行删除命令会先完成上次的收尾。匹配会话的 <code>pi05_quality/</code>（训练集、深度、报告）一并移除。旧示范若用自定义会话根，删除时传入采集时的 <code>--save-dir</code>。先前独立发布的汇总集需按新的会话清单重新生成。这与常规清洗另写新目录属于两种不同操作。历史集合复查可用独立 Python 环境和官方 <code>LeRobotDataset</code> 的 <code>video_backend='pyav'</code>；先查 <code>len(dataset)</code>、episode 索引，再取对应行和图像。</p>
+<h2 id="transfer">数据传输和两台机器分工</h2>
+<h3 id="_2">单机内从设备到数据行</h3>
+<p><strong>控制方向</strong>为 Joy-Con HID → Python 控制器 → ROS 2 JointState → AgileX 驱动 → SocketCAN → 六轴和夹爪。<strong>反馈方向</strong>为电机／夹爪 → CAN → ROS 2 JointState、PoseStamped 和诊断 → 遥操器、监护与采集器。<strong>相机方向</strong>为 USB 图像 → RealSense ROS 或 usb_cam → ROS 2 Image／CameraInfo → 同步器 → 编码线程。ROS 2 通过当前 RMW／DDS 图发现节点和订阅者：图像和普通传感器观测使用 best-effort 订阅，实际控制命令采用 reliable 订阅，静态 TF 采用 transient-local。不同流的 QoS 与时间来源由各自发布者决定。出现“两个终端都起来了但没数据”时，应先检查是否在相同 ROS_DOMAIN_ID、命名空间和 QoS 下，看话题是否真的收到消息。</p>
+<h3 id="_3">离线向计算主机交付</h3>
+<p><strong>交付单位是发布后的整个 LeRobot 根目录。</strong> 单条选 <code>&lt;会话&gt;/pi05_quality/lerobot/</code>，多条选 <code>&lt;发布目录&gt;/lerobot/</code>。保留相对目录、两路视频、Parquet、任务表、episode 元数据和分位数。需要深度的任务另外同步平级的 <code>depth/</code>（连同索引及标定）。训练端从本地根路径载入。每条示范的 result 与 label 可在汇总集的 episode 元数据和发布报告中查看；若要追溯实际命令，另附原始 manifest、provenance 和会话报告；合并时按传给 release 的会话顺序编号。</p>
+<p>本机实现了发布集生成；传输时操作员指定计算主机账户和新的接收目录。已有 SSH 通道时，下面是用 rsync 传递该目录的示例。先在远端准备本次专用接收目录，完整传完再交给训练进程读取。命令中的变量由当次操作者填写。</p>
+<pre><code class="language-bash"># RELEASE 指向已生成的 lerobot/ 目录，COMPUTE 为 SSH 用户@主机，REMOTE_DIR 为本次远端接收根
+rsync -a --partial --info=progress2 -- &quot;$RELEASE/&quot; &quot;$COMPUTE:$REMOTE_DIR/&quot;
+</code></pre>
+<p><code>RELEASE/</code> 末尾的斜杠表示复制根目录内容，远端应直接看到 <code>meta/</code>、<code>data/</code>、<code>videos/</code> 和该版本随带的 <code>depth/</code>。同步中断可对同一未完成目的地重复该命令。数据目录不进入源码 Git 仓库。本说明不登记主机地址、账号或凭据，也不将发布集生成记作已上传。</p>
+<h3 id="rtc">在线远程 RTC</h3>
+<p>计算主机负责以 <code>lerobot/pi05_base</code> 为底座，走 Hugging Face LeRobot 原生 pi05 和 PEFT（Parameter-Efficient Fine-Tuning）的 LoRA（Low-Rank Adaptation）微调，提供可加载的 checkpoint 及配套 processors，然后运行官方 Policy Server。机器人主机以官方 rollout 进程加载本机 <code>lerobot_robot_piper_ros</code> 硬件插件。旧的 <code>lerobot.async_inference.robot_client</code> 使用普通队列；本项目设计接到 LeRobot v0.7.0 的 <strong>remote / rtc_guided</strong> 实现。</p>
+<ol>
+<li><strong>观测。</strong> 插件订阅七维关节反馈和双路 640×480 RGB，按名称重排，用与采集相同的腕部提亮得到部署输入。ROS 反馈、图像源的时间差上限 50 ms，年龄上限 150 ms。发布的数据集中保有原始深度，当前模型部署输入选择 state、global RGB 和 wrist RGB。</li>
+<li><strong>远程推理。</strong> 官方 remote 后端通过 Zenoh 端点异步提交观测，官方 RTC（Real-Time Chunking）运行时协调剩余动作队列和下一段 action chunk。接收侧继续按 15 Hz 消费动作。队列和网络协议由官方实现；本机 Robot 插件负责 ROS 观测、指令和保护。约定语义标识为 <code>piper-absolute-rad-m-v1</code>。配置模板为 <code>agx_arm_ws/clients/lerobot_robot_piper_ros/server.example.yaml</code>，由计算主机填写 checkpoint、监听端点和实际部署参数。</li>
+<li><strong>执行。</strong> 对返回的七维绝对目标检查有限性、名称、物理限位和相对实测值／上次下发值的单步速度。计算步长的时间最多按一个 15 Hz 周期计，采用已有的 3°/s 和 0.005 m/s 上限；无可行区间、反馈失效或租约超时触发保持／停止。插件发布到 <code>/control/joint_states</code>，并与遥操共享控制锁。现场软件急停服务是 <code>/piper/rtc/stop</code>（std_srvs/srv/Empty）。</li>
+<li><strong>部署进度。</strong> 硬件插件、服务端示例和 CLI 对接方式已写入源码。按实际计算机地址替换端点，待模型和 processors 就绪并完成两端联调后，才能确认远端策略的时延、队列续接和抓取表现。两端入口如下。<a href="https://huggingface.co/docs/lerobot/v0.7.0/en/remote_inference">官方远程推理说明</a></li>
+</ol>
+<pre><code class="language-bash"># 计算主机，server.yaml 为填好参数的实际配置
+lerobot-policy-server --config_path=server.yaml
+
+# 机器人宿主机，使用可访问 Jazzy 系统包的独立 Python 3.12 环境
+source /opt/ros/jazzy/setup.bash
+source ~/pan1/agx_arm_ws/install/setup.bash
+python -m pip install -e ~/pan1/agx_arm_ws/clients/lerobot_robot_piper_ros
+lerobot-rollout --inference.type=remote --inference.mode=rtc_guided \
+  --inference.endpoint=&quot;tcp/${PIPER_SERVER_IP}:7447&quot; --inference.deployment=piper \
+  --inference.semantics=piper-absolute-rad-m-v1 --robot.type=piper_ros \
+  --fps=15 --task='put the green block into the brown container' --interactive=true
+</code></pre>
+<p>计算主机的示例端点默认仅监听回环地址，跨机时须改为实际实验网接口。现场让机械臂处于静止就绪状态、两路图像工作、退出其他运动控制源后，交互终端输入 <code>/start</code> 开始执行。</p>
+<h2 id="maintenance">历史 MCAP、格式迁移和故障定位</h2>
+<p><strong>旧数据如何回读。</strong> 项目早期用 ROS 2 <code>rosbag2</code>／MCAP 被动录制图像、相机信息、TF、反馈和命令。流程是 <code>record → inspect → export → validate → lerobot → check/view</code>：先检查 bag 内实际话题和时间范围，用 <code>rosbag2_py</code> 读取和反序列化消息，按参考时刻匹配观测，生成 aligned 目录、图像、数值及来源映射，再调用相匹配的官方 writer 生成数据集。<code>import-bag</code> 还能按紧凑存储方式导入已有会话。离线 compact import 使用最近邻观测和观测之后、时间窗内的实际命令；实时 compact 使用 tick 时刻已发布的命令。混合历史数据前先看 manifest 的动作对齐规则和图像键。</p>
+<p>历史 <code>openpi-v2.1</code> 工具实现过 PiPER 单臂的输入／输出适配、RGB 类型与布局转换、七维 state/action 映射以及加载回读，部分旧映射使用 <code>observation.images.overview</code>。当前 Joy-Con pi05 数据使用 v3.0 和 <code>observation.images.global</code>；旧兼容代码在 <code>piper_capture/{adapter,openpi_config,lerobot_export,lerobot_compat}.py</code>。显式给出 <code>--format</code> 并选用对应 Python 环境，能避免把旧集合按当前契约误读。<a href="https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3">LeRobotDataset v3</a></p>
+<table>
+<thead>
+<tr>
+<th>现场现象</th>
+<th>从哪里开始查</th>
+<th>处置依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>驱动已启动却没有关节反馈</td>
+<td><code>ip -details -statistics link show can0</code>、<code>candump</code>、<code>joystatus</code>、ROS 节点和反馈发布者</td>
+<td>先区分 CAN 未收包、ROS 域不同、重复驱动、示教未结束和控制门未打开</td>
+</tr>
+<tr>
+<td>Joy-Con 不能解锁或暂时不响应</td>
+<td><code>joycon monitor --seconds 10</code>、<code>joycon doctor</code>，会话 <code>joycon_logs/</code> 的序号／时间／状态</td>
+<td>核对 hidraw 设备、静置标定、真实丢报和摇杆回中；依照终端提示恢复</td>
+</tr>
+<tr>
+<td>相机已出图但拒绝开始或示范不能发布</td>
+<td><code>joycon episode status --json</code>、<code>compact_status.json</code>、<code>capture.log</code>，事后看 <code>pi05_quality/report.json</code></td>
+<td>分开检查 RGB、深度、CameraInfo、唯一帧率、曝光和时间戳；对齐问题可追到原始 header 与 receive</td>
+</tr>
+<tr>
+<td>集合被占用</td>
+<td><code>python3 ~/pan1/piper_capture_lock.py --dataset "$BUNDLE"</code>；同时查实际会话和锁持有者</td>
+<td>正在采集时从相应终端 stop 或 discard。确认是遗留空闲采集器后，专用工具的 <code>--release-idle</code> 核验身份并请求正常退出。直接删除锁文件会创建两个不同的锁对象</td>
+</tr>
+<tr>
+<td>找不到深度或视频行</td>
+<td>按该集合 <code>meta/info.json</code>、<code>meta/episodes/</code> 和深度索引定位</td>
+<td>分别查看原始集合的 depth/ 和清洗版 pi05_quality/depth/。历史缺深度的数据按索引的 valid 标记处理</td>
+</tr>
+<tr>
+<td>跨机读到的任务、分位数或视频不匹配</td>
+<td>核对是否传了同一个完整发布根，检查 task_index、分片索引、q01/q99 和特征名</td>
+<td>训练端使用与该发布相匹配的 processor、任务表和图像键，按会话或 episode 划分训练／验证，避免同一示范相邻帧跨集合</td>
+</tr>
+</tbody>
+</table>
+<h3 id="read-frame">按 episode 找到数值行并读一帧</h3>
+<p>在载入 Joy-Con 工作空间的终端中，把 <code>DATASET_ROOT</code> 指向某个已生成的 v3 根目录，用宿主机的 v3 环境运行下面的只读示例。episode 编号可由原始 manifest 或该发布的元数据取得。合并后的发布会重新编号。</p>
+<pre><code class="language-bash">&quot;$HOME/pan1/agx_arm_ws/.venv-lerobot-v3/bin/python&quot; - &quot;$DATASET_ROOT&quot; &lt;&lt;'PYTHON'
+from pathlib import Path
+import sys
+import pandas as pd
+from piper_capture.lerobot_export import official_api
+
+root = Path(sys.argv[1]).resolve()
+episodes = pd.read_parquet(root / &quot;meta/episodes&quot;)
+ep = episodes.loc[episodes.episode_index == 0].iloc[0]
+i = int(ep.dataset_from_index)
+ds = official_api(&quot;v3.0&quot;)(&quot;local/piper_pi05&quot;, root=root, video_backend=&quot;pyav&quot;)
+sample = ds[i]
+print(sample[&quot;task&quot;], sample[&quot;observation.state&quot;], sample[&quot;action&quot;])
+print(sample[&quot;observation.images.global&quot;].shape, sample[&quot;observation.images.wrist&quot;].shape)
+PYTHON
+</code></pre>
+<h2 id="sources">上游基线与本机交付清单</h2>
+<table>
+<thead>
+<tr>
+<th>上游或工具</th>
+<th>本机增加、包装或复用的部分</th>
+<th>找实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AgileX <code>agx_arm_ros</code> 提交 <code>286633e0d2edb038ee3a1047d9feb7f614a1c076</code>；URDF 子模块 <code>680fa925cd00db7e2628563d2edc5540963045de</code></td>
+<td>官方驱动/模型；本地补上 CAN 选择、诊断、失败处理及静止示教接管服务</td>
+<td><code>agx_arm_ws/src/agx_arm_ros</code>；发布包 <code>patches/agx_arm_ros.patch</code></td>
+</tr>
+<tr>
+<td>AgileX <code>pyAgxArm</code> 提交 <code>d90e234ba8e408cfa964b38aa9120b3131fc9f85</code></td>
+<td>官方 CAN SDK；本机加 ROS 启动、范围依据、点动和状态检查</td>
+<td><code>pyAgxArm</code>、<code>piper_tools</code>、<code>piper_control</code></td>
+</tr>
+<tr>
+<td>box2ai-robotics <code>joycon-robotics</code> @ <code>3e37ebfdf1db88fe4ecaa7018ae9c8c49efcde0e</code> 和 <code>rebot-joycon</code> @ <code>dd9797518609c3d3336734581fac6ee0d7ffdc1b</code></td>
+<td>输入及架构参考；PiPER HID 读线程、相对姿态、IK、夹爪、控制监督和采集入口为本机代码</td>
+<td><code>piper_joycon</code>、<code>joycon_ws</code>；发布包 <code>references/</code></td>
+</tr>
+<tr>
+<td>RealSense ROS 4.58.4；ros-drivers/usb_cam 0.8.1；OpenCV；ROS camera_calibration；handeye_calibration_ros</td>
+<td>双相机 launch、控件回读、腕部提亮、深度尺度、棋盘检测与复测、固定相机外参</td>
+<td><code>piper_capture/launch</code>、<code>piper_capture/config</code>、<code>piper_handeye.sh</code>、<code>piper_c960_calibrate.sh</code>；发布包 <code>patches/usb_cam-timestamp.patch</code></td>
+</tr>
+<tr>
+<td>官方 LeRobot 数据模块提交 <code>33cad37054c2b594ceba57463e8f11ee374fa93c</code>；v0.4.4 分位数脚本</td>
+<td>对接官方数据布局，补实时写入与 PyAV 19 兼容，增加时间溯源、深度附属数据、逐条清洗与跨条发布</td>
+<td><code>streaming_dataset.py</code>、<code>compact_record.py</code>、<code>compact_sync.py</code>、<code>pi05_quality.py</code>、<code>depth_sidecar.py</code>、<code>pi05_release.py</code>，以及 <code>agx_arm_ws/vendor/*/SOURCE_MANIFEST.json</code></td>
+</tr>
+<tr>
+<td>LeRobot v0.7.0、原生 pi05、PEFT LoRA、官方 RTC</td>
+<td>本机 ROS 2 Robot 插件与计算主机 server 配置模板；模型和服务端在计算主机</td>
+<td><code>agx_arm_ws/clients/lerobot_robot_piper_ros/</code></td>
+</tr>
+<tr>
+<td>工作空间与交接</td>
+<td>shell 快捷命令、环境隔离、桌面文档入口、源码快照、按上游生成的补丁</td>
+<td><code>joycon_ws/bin</code>、<code>joycon_ws/config</code>、<code>agx_arm_ws/scripts</code>、<code>agx_arm_ws/piper_commands.bash</code>、<code>pi05_project/github/</code></td>
+</tr>
+</tbody>
+</table>
+<p>模型、数据、安装和交接各有位置。宿主机运行同名工作空间源码，<code>pi05_project/github/</code> 是准备统一提交的文件树，包含本机集成源码、官方基线说明及补丁。更新程序后同步相应源码到交接树；驱动补丁以指定提交为基线；数据集、标定原件、个人环境和运行日志按原来的用途保存。上游入口见 <a href="https://github.com/agilexrobotics/agx_arm_ros">AgileX ROS 2</a>、<a href="https://github.com/realsenseai/realsense-ros">RealSense ROS</a>、<a href="https://github.com/ros-drivers/usb_cam">usb_cam</a>、<a href="https://github.com/huggingface/lerobot">Hugging Face LeRobot</a>。</p>
+<h2 id="commands">Joy-Con 参数与命令生成器</h2>
+<p>选择本次任务、速度和相机参数，复制生成的命令到相应终端。生成器沿用现场使用的本地表单。当前 pi05 采集请选择 compact、v3.0、15 Hz；相机和手柄程序由操作者在终端启动。</p>
+<section class="generator">
+<p>填写后复制生成的命令到已 source 的终端。此页面只生成文本，<strong>不会执行命令或连接机械臂</strong>。</p>
+<form id="params"><div class="grid">
+<label>速率倍率<input id="speed" type="number" min="0.25" max="10" step="0.25" value="2" required></label>
+<label>体感角度比例（保持 1 即为 1:1）<input id="gain" type="number" min="0.25" max="4" step="0.25" value="1" required></label>
+<label>关节内留量（度）<input id="margin" type="number" min="0.1" max="5" step="0.1" value="1" required></label>
+<label>平移坐标<select id="frame"><option value="hand">ZR 配对后随手柄相对转动（hand，默认）</option><option value="base">固定基座坐标（base，可选）</option></select></label>
+<label>hand 初始前向<select id="hand-reference"><option value="arm">机械臂从基座向外（arm，默认）</option><option value="tool">夹爪局部 +Z 指向（tool）</option></select></label>
+<label>平移时的朝向<select id="translation-attitude"><option value="free">只控制位置，朝向自然变化（free，默认）</option><option value="hold">严格保持朝向（hold）</option></select></label>
+<label>夹爪张开宽度（米）<input id="gripper" type="number" min="0.005" max="0.1" step="0.001" value="0.07" required></label>
+<label>运行秒数（0 持续运行）<input id="seconds" type="number" min="0" step="1" value="0" required></label>
+<label>连续断报故障超时（秒）<input id="input-timeout" type="number" min="0.5" max="60" step="0.5" value="30" required><small>150ms 后先保持，恢复居中后继续；与进程看门狗不同。</small></label>
+</div>
+<label class="check"><input id="execute" type="checkbox" checked>生成真机命令（--execute），取消则生成预览命令</label>
+<label class="check"><input id="record" type="checkbox">同时采集</label>
+<div class="grid">
+<label>实际任务描述<textarea id="task" placeholder="用英文描述实际采集的任务">put the green block into the brown container</textarea></label>
+<label>运行日志 / 旧 Bag 会话根目录<input id="savedir" type="text" value="/home/minghuaz/pan1/piper_data/joycon"></label>
+<label>保存格式<select id="format"><option value="compact">双 RGB 视频：H.264（compact，默认）</option><option value="openpi-v21">旧 Bag→OpenPI v2.1</option><option value="lerobot-v3">旧 Bag→LeRobot v3</option><option value="aligned">旧 Bag→aligned</option><option value="mcap">原始 MCAP</option></select></label>
+<label>图像容器<select id="image"><option value="">随格式自动选择</option><option value="image">image</option><option value="video">video</option></select></label>
+</div>
+<div id="compact-params"><div class="grid">
+<label>最终数据集目录<input id="dataset" type="text" value="/home/minghuaz/pan1/piper_data/datasets/piper_pi05_capture"></label>
+<label>数据集标识 repo_id<input id="repo-id" type="text" value="local/piper_pi05_capture"></label>
+<label>数据集版本<select id="dataset-format"><option value="openpi-v2.1">OpenPI 对应 v2.1</option><option value="v3.0" selected>LeRobot v3.0</option></select></label>
+<label>采样率 FPS<input id="data-fps" type="number" min="1" max="60" step="1" value="15"></label>
+<label>H.264 CRF<input id="crf" type="number" min="0" max="35" step="1" value="20"></label>
+<label>编码预设<select id="video-preset"><option value="veryfast">veryfast（默认）</option><option value="ultrafast">ultrafast</option><option value="superfast">superfast</option><option value="faster">faster</option><option value="fast">fast</option><option value="medium">medium</option></select></label>
+</div></div>
+<label class="check"><input id="cameras" type="checkbox" checked>自动启动缺少的相机</label>
+<label class="check"><input id="preview" type="checkbox" checked>双 RGB 预览</label>
+<details><summary>高级输入：设备、TCP、会话名及日志</summary><div class="grid">
+<label>设备路径（留空自动识别）<input id="device" type="text" placeholder="/dev/hidraw0"></label>
+<label>会话名（留空自动命名）<input id="episode" type="text" placeholder="不能覆盖已有会话"></label>
+<label>TCP X（米）<input id="tcpx" type="number" min="-0.3" max="0.3" step="0.0001" value="0" required></label>
+<label>TCP Y（米）<input id="tcpy" type="number" min="-0.3" max="0.3" step="0.0001" value="0" required></label>
+<label>TCP Z（米）<input id="tcpz" type="number" min="-0.3" max="0.3" step="0.0001" value="0.1425" required></label>
+<label>日志目录<input id="logdir" type="text" value="/home/minghuaz/pan1/piper_joycon_logs"></label>
+</div></details></form>
+<pre id="generated" tabindex="0"></pre>
+<button id="copy" type="button">复制命令</button> <span id="copy-status" class="sub"></span>
+<div id="episode-commands" hidden>
+<h3>在另一个已 source 的终端按阶段执行</h3>
+<p>以下按钮只复制单个操作；开始、保存、丢弃和状态分别使用。先松开运动输入，再保存或丢弃并等待遥操作退出。</p>
+<p>开始：</p><pre id="generated-start"></pre><button id="copy-start" type="button">复制开始命令</button> <span id="copy-start-status" class="sub"></span>
+<p>保存：</p><pre id="generated-stop"></pre><button id="copy-stop" type="button">复制保存命令</button> <span id="copy-stop-status" class="sub"></span>
+<p>丢弃当前未提交片段：</p><pre id="generated-discard"></pre><button id="copy-discard" type="button">复制丢弃命令</button> <span id="copy-discard-status" class="sub"></span>
+<p>状态：</p><pre id="generated-status"></pre><button id="copy-status-command" type="button">复制状态命令</button> <span id="copy-status-command-status" class="sub"></span>
+</div>
+<h3>回零参数填空</h3>
+<p>先退出遥操作/采集。以下独立生成回零命令；不会执行。</p>
+<form id="home-params"><div class="grid">
+<label>回零关节速度上限（度/秒）<input id="home-speed" type="number" min="0.25" max="15" step="0.25" value="3" required></label>
+<label>回零运动超时（秒）<input id="home-timeout" type="number" min="5" max="600" step="1" value="90" required></label>
+</div><label class="check"><input id="home-execute" type="checkbox" checked>生成 --execute；取消则只读计划</label></form>
+<pre id="generated-home" tabindex="0"></pre>
+<button id="copy-home" type="button">复制回零命令</button> <span id="copy-home-status" class="sub"></span>
+</section>
+</main>
+<script>
+(function () {
+  var el = function (id) { return document.getElementById(id); };
+  var q = function (value) { return String.fromCharCode(39) + String(value).replace(/'/g, String.fromCharCode(39, 92, 39, 39)) + String.fromCharCode(39); };
+  function update() {
+    var recording = el('record').checked;
+    var compact = recording && el('format').value === 'compact';
+    el('compact-params').hidden = !compact;
+    el('episode-commands').hidden = true;
+    ['dataset', 'repo-id', 'dataset-format', 'data-fps', 'crf', 'video-preset'].forEach(function (id) { el(id).disabled = !compact; });
+    ['dataset', 'repo-id', 'data-fps', 'crf'].forEach(function (id) { el(id).required = compact; });
+    ['start', 'stop', 'discard', 'status'].forEach(function (operation) { el('generated-' + operation).textContent = ''; });
+    el('image').disabled = compact;
+    el('task').required = recording;
+    if (!el('params').checkValidity()) {
+      el('generated').textContent = '# 请填写有效参数；采集时必须填写真实任务描述。';
+      return;
+    }
+    if (recording && !el('execute').checked) {
+      el('generated').textContent = '# 采集需要真机输出（--execute）；预览不作为真实示范采集。';
+      return;
+    }
+    if (recording && !el('task').value.trim()) {
+      el('generated').textContent = '# 请先填写实际任务描述。'; return;
+    }
+    if (compact && (!el('dataset').value.trim() || !el('repo-id').value.trim())) {
+      el('generated').textContent = '# 请填写数据集目录和 repo_id。'; return;
+    }
+    var offset = ['tcpx', 'tcpy', 'tcpz'].map(function (id) { return Number(el(id).value); });
+    if (Math.hypot.apply(Math, offset) > 0.3) {
+      el('generated').textContent = '# TCP 偏移向量长度必须不超过 0.3 米。'; return;
+    }
+    var lines = ['joycon ' + (recording ? 'record' : 'run') + (el('execute').checked ? ' --execute' : '')];
+    lines.push('  --speed ' + el('speed').value);
+    lines.push('  --orientation-gain ' + el('gain').value);
+    lines.push('  --joint-margin-deg ' + el('margin').value);
+    lines.push('  --translation-frame ' + el('frame').value);
+    lines.push('  --hand-reference ' + el('hand-reference').value);
+    lines.push('  --translation-attitude ' + el('translation-attitude').value);
+    lines.push('  --gripper-open ' + el('gripper').value);
+    lines.push('  --seconds ' + el('seconds').value);
+    lines.push('  --input-timeout ' + el('input-timeout').value);
+    lines.push('  --tcp-offset ' + offset.join(' '));
+    lines.push('  --log-dir ' + q(el('logdir').value));
+    if (el('device').value.trim()) lines.push('  --device ' + q(el('device').value.trim()));
+    if (recording) {
+      lines.push('  --task ' + q(el('task').value.trim()));
+      lines.push('  --save-dir ' + q(el('savedir').value));
+      lines.push('  --record-format ' + el('format').value);
+      if (compact) {
+        lines.push('  --dataset ' + q(el('dataset').value.trim()));
+        lines.push('  --repo-id ' + q(el('repo-id').value.trim()));
+        lines.push('  --dataset-format ' + el('dataset-format').value);
+        lines.push('  --fps ' + el('data-fps').value);
+        lines.push('  --crf ' + el('crf').value);
+        lines.push('  --video-preset ' + el('video-preset').value);
+        ['start', 'stop', 'discard', 'status'].forEach(function (operation) {
+          el('generated-' + operation).textContent = 'joycon episode ' + operation + ' --dataset ' + q(el('dataset').value.trim()) +
+            (operation === 'start' ? ' --task ' + q(el('task').value.trim()) : '');
+        });
+        el('episode-commands').hidden = false;
+      }
+      if (el('image').value && ['lerobot-v3', 'openpi-v21'].indexOf(el('format').value) >= 0) lines.push('  --image-mode ' + el('image').value);
+      if (el('episode').value.trim()) lines.push('  --episode-id ' + q(el('episode').value.trim()));
+      lines.push(el('cameras').checked ? '  --start-cameras' : '  --no-start-cameras');
+      lines.push(el('preview').checked ? '  --camera-preview' : '  --no-camera-preview');
+    }
+    el('generated').textContent = 'source ~/pan1/joycon_ws/setup.bash\n' + lines.join(' ' + String.fromCharCode(92, 10));
+    el('copy-status').textContent = '';
+  }
+  el('params').addEventListener('input', update);
+  el('params').addEventListener('change', update);
+  el('params').addEventListener('submit', function (event) { event.preventDefault(); });
+  function updateHome() {
+    el('copy-home-status').textContent = '';
+    if (!el('home-params').checkValidity()) {
+      el('generated-home').textContent = '# 回零速度须在 0.25..15 度/秒，超时在 5..600 秒。'; return;
+    }
+    el('generated-home').textContent = 'source ~/pan1/joycon_ws/setup.bash\njoycon home' +
+      (el('home-execute').checked ? ' --execute' : '') +
+      ' --speed-deg-s ' + el('home-speed').value + ' --timeout ' + el('home-timeout').value;
+  }
+  el('home-params').addEventListener('input', updateHome);
+  el('home-params').addEventListener('change', updateHome);
+  el('home-params').addEventListener('submit', function (event) { event.preventDefault(); });
+  async function copyCommand(output, status) {
+    var text = el(output).textContent;
+    try {
+      if (!navigator.clipboard) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      el(status).textContent = '已复制；本页面未执行命令。';
+    } catch (error) {
+      var range = document.createRange(); range.selectNodeContents(el(output));
+      var selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      el(status).textContent = '已选中命令，请按 Ctrl+C 复制。';
+    }
+  }
+  el('copy').addEventListener('click', function () { copyCommand('generated', 'copy-status'); });
+  el('copy-home').addEventListener('click', function () { copyCommand('generated-home', 'copy-home-status'); });
+  ['start', 'stop', 'discard', 'status'].forEach(function (operation) {
+    var button = operation === 'status' ? 'copy-status-command' : 'copy-' + operation;
+    el(button).addEventListener('click', function () { copyCommand('generated-' + operation, button + '-status'); });
+  });
+  update();
+  updateHome();
+}());
+</script>
+</body></html>

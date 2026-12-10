@@ -1,0 +1,38 @@
+deployment: piper
+model:
+  repo_or_path: /path/to/finetuned_pi05/pretrained_model
+  device: cuda
+execution:
+  supported_modes: [rtc_guided]
+  action_fps: 15.0
+  rtc:
+    enabled: true
+    mode: guided
+    execution_horizon: 10
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/127.0.0.1:7447]
+robot_type: piper_ros
+semantics: piper-absolute-rad-m-v1
+features:
+  - name: observation.state
+    shape: [7]
+    dtype: float32
+    names: &components [joint1.pos, joint2.pos, joint3.pos, joint4.pos, joint5.pos, joint6.pos, gripper.pos]
+    semantics: piper-absolute-rad-m-v1
+  - name: observation.images.global
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: piper-global-rgb-v1
+  - name: observation.images.wrist
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: piper-wrist-rgb-v1
+action_feature:
+  name: action
+  shape: [7]
+  dtype: float32
+  names: *components
+  semantics: piper-absolute-rad-m-v1

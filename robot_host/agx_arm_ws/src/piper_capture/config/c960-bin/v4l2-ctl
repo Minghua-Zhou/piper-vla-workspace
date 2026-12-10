@@ -1,0 +1,13 @@
+#!/bin/sh
+# usb_cam 0.8.1 uses this exact invocation for one control at a time.
+if [ "$#" = 3 ] && [ "$2" = -c ]; then
+    case "${3%%=*}" in
+        exposure_auto) key=${PIPER_C960_exposure_auto:-auto_exposure} ;;
+        exposure_absolute) key=${PIPER_C960_exposure_absolute:-exposure_time_absolute} ;;
+        focus_auto) key=${PIPER_C960_focus_auto:-focus_automatic_continuous} ;;
+        white_balance_temperature_auto) key=${PIPER_C960_white_balance_temperature_auto:-white_balance_automatic} ;;
+        *) exec /usr/bin/v4l2-ctl "$@" ;;
+    esac
+    exec /usr/bin/v4l2-ctl "$1" -c "$key=${3#*=}"
+fi
+exec /usr/bin/v4l2-ctl "$@"

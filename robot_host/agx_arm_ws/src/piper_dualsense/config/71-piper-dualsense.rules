@@ -1,0 +1,2 @@
+# Optional host-side udev ACL for the Sony gamepad only. Do not chmod all inputs.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"

@@ -1,0 +1,67 @@
+{
+  "repository": "https://github.com/box2ai-robotics/joycon-robotics.git",
+  "commit": "3e37ebfdf1db88fe4ecaa7018ae9c8c49efcde0e",
+  "scope": "all Python package source, setup metadata, README and LICENSE; kernel/DKMS/vendor binaries omitted; review-only; PiPER uses native Linux HID input",
+  "files": [
+    {
+      "path": "LICENSE",
+      "git_blob_sha": "f6503d9eaf27dda22d775523bdd530bfb449cc3e",
+      "bytes": 1071
+    },
+    {
+      "path": "README.md",
+      "git_blob_sha": "7dbd629df593a284d7cd2f886b3bf30f16481f1b",
+      "bytes": 6888
+    },
+    {
+      "path": "README_zh.md",
+      "git_blob_sha": "3867bbbd30c7addb95b5da8cd711113f2d3dff11",
+      "bytes": 6505
+    },
+    {
+      "path": "joyconrobotics/__init__.py",
+      "git_blob_sha": "51487a138fb171ea4d79b46882c5d39b35ca8070",
+      "bytes": 103
+    },
+    {
+      "path": "joyconrobotics/constants.py",
+      "git_blob_sha": "222eff6723042da32a0e176ed0640d641054b0e9",
+      "bytes": 569
+    },
+    {
+      "path": "joyconrobotics/device.py",
+      "git_blob_sha": "a0f411c0f09055312fb1a177217e518892809695",
+      "bytes": 2094
+    },
+    {
+      "path": "joyconrobotics/event.py",
+      "git_blob_sha": "b72a44f3de651bbf6bdf813e64a05138e24a8ea7",
+      "bytes": 5473
+    },
+    {
+      "path": "joyconrobotics/gyro.py",
+      "git_blob_sha": "02157bc9e488dc57d3221d3c711bc6995b8d0067",
+      "bytes": 2782
+    },
+    {
+      "path": "joyconrobotics/joycon.py",
+      "git_blob_sha": "7d20ee7d61bbc8c1d483238d7dae26e7a74976a0",
+      "bytes": 17379
+    },
+    {
+      "path": "joyconrobotics/joyconrobotics.py",
+      "git_blob_sha": "f91e3fc4646b7ad2891fd6a354c4e330decee851",
+      "bytes": 25795
+    },
+    {
+      "path": "joyconrobotics/wrappers.py",
+      "git_blob_sha": "e8b5e0853538170ea21dc5e72997bd361b794dd8",
+      "bytes": 4394
+    },
+    {
+      "path": "setup.py",
+      "git_blob_sha": "af2dc19a9849c60a571e8d60b99951e7d3d52bd6",
+      "bytes": 984
+    }
+  ]
+}

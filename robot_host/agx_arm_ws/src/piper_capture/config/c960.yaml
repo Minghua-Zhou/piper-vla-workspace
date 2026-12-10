@@ -1,0 +1,24 @@
+/piper/global/c960:
+  ros__parameters:
+    video_device: /dev/v4l/by-id/usb-EMEET_EMEET_SmartCam_C960_4K_A260920000500725-video-index0
+    image_width: 640
+    image_height: 480
+    framerate: 30.0
+    io_method: mmap
+    pixel_format: mjpeg2rgb
+    # C960 MJPEG payload decodes as planar 4:2:0. 4:2:2 causes sws_scale crashes.
+    av_device_format: YUV420P
+    frame_id: piper_global_optical_frame
+    camera_name: c960
+    # Tabletop RGB settings; exposure is in 100 microsecond units.
+    brightness: 0
+    contrast: 60
+    saturation: 80
+    sharpness: 64
+    gain: 0
+    autoexposure: false
+    auto_white_balance: false
+    autofocus: false
+    exposure: 30
+    white_balance: 5000
+    focus: 400
