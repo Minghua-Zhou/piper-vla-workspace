@@ -94,7 +94,11 @@ def run_preflight_checks(
             from client_piper.ros2_piper_backend import ROS2PiperBackend
 
             ros_backend = ROS2PiperBackend(
-                cfg.robot, cfg.safety, node_name="piper_preflight_ro_arm", startup_timeout_s=4.0
+                cfg.robot,
+                cfg.safety,
+                node_name="piper_preflight_ro_arm",
+                startup_timeout_s=4.0,
+                enable_control_gate=False,  # 100% READ-ONLY: never open /control_enable or create publisher!
             )
             ros_cams = ROS2DualCameraRig(
                 cfg.exterior_camera,
@@ -111,6 +115,7 @@ def run_preflight_checks(
             probe_node = rclpy.create_node("piper_preflight_topic_probe")
             time.sleep(0.4)
             topic_map = dict(probe_node.get_topic_names_and_types())
+            service_map = dict(probe_node.get_service_names_and_types())
             probe_node.destroy_node()
 
             required_topics = [
@@ -120,21 +125,24 @@ def run_preflight_checks(
                 cfg.wrist_camera.ros2_rgb_topic,
             ]
             missing_topics = [t for t in required_topics if t not in topic_map]
+            has_ctrl_enable = "/control_enable" in service_map
             img_candidates = sorted(
                 t for t, types in topic_map.items() if any("Image" in tp for tp in types)
             )
             results.append(
                 CheckResult(
-                    name="2. ROS 2 Active Topics",
-                    passed=len(missing_topics) == 0,
+                    name="2. ROS 2 Active Topics & /control_enable Gate",
+                    passed=(len(missing_topics) == 0 and has_ctrl_enable),
                     detail=(
-                        f"Found all {len(required_topics)} required topics (total graph topics={len(topic_map)})"
-                        if not missing_topics
-                        else f"Missing topics: {missing_topics} | Discovered Image topics: {img_candidates}"
+                        f"Found all {len(required_topics)} required topics + `/control_enable` service "
+                        f"(total graph topics={len(topic_map)})"
+                        if (not missing_topics and has_ctrl_enable)
+                        else f"Missing topics: {missing_topics} | /control_enable={has_ctrl_enable} | "
+                        f"Discovered Image topics: {img_candidates}"
                     ),
                     fix_hint=(
-                        "Start PiPER CAN driver + c960.launch.py + wrist_existing.launch.py, "
-                        "or update ros2_*_topic in configs/piper_hardware.yaml to match discovered topics."
+                        "Start PiPER CAN driver (`piper_tools/start_driver.sh --speed 25`) + "
+                        "c960.launch.py + wrist_existing.launch.py."
                     ),
                 )
             )
@@ -156,16 +164,25 @@ def run_preflight_checks(
             max_dist_ready = max(
                 abs(a - b) for a, b in zip(st.joints_rad, cfg.robot.ready_pose_rad)
             )
+            arm_diag = diag.get("diagnostics", {}).get("arm", {}).get("arm", {})
+            arm_vals = arm_diag.get("values", {})
+            diag_ok = True
+            diag_note = "diag=not_received"
+            if arm_vals:
+                ctrl_mode = arm_vals.get("ctrl_mode", "?")
+                err_st = arm_vals.get("err_status", "?")
+                diag_ok = (err_st == "0" and arm_diag.get("level", 0) == 0)
+                diag_note = f"ctrl_mode={ctrl_mode} err_status={err_st}"
             results.append(
                 CheckResult(
-                    name="3. Live PiPER Joint & TCP Feedback (Read-Only)",
-                    passed=in_limits and diag["joint_rx_count"] >= 2,
+                    name="3. Live PiPER Joint, TCP & Arm Diagnostics (Read-Only)",
+                    passed=in_limits and diag["joint_rx_count"] >= 2 and diag_ok,
                     detail=(
-                        f"hz={diag['joint_hz']:.1f} | names={diag['joint_names']} | "
+                        f"hz={diag['joint_hz']:.1f} | names={diag['joint_names']} | {diag_note} | "
                         f"q={[round(x, 3) for x in st.joints_rad]} | grip={st.gripper_m*1000:.1f}mm | "
                         f"max_dist_to_ready={max_dist_ready:.2f}rad | tcp={'OK' if live_tcp_pose else 'MISSING'}"
                     ),
-                    fix_hint="Verify agx_arm_ros driver is running and publishing /feedback/joint_states + /feedback/tcp_pose.",
+                    fix_hint="Verify agx_arm_ros driver is enabled (`ctrl_mode=1`, `err_status=0`) and publishing /feedback/joint_states + /feedback/tcp_pose.",
                 )
             )
 

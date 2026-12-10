@@ -48,6 +48,8 @@ class ROS2PiperBackend(PiperBackend):
         node_name: str = "piper_vla_rtc_client",
         startup_timeout_s: float = 5.0,
         max_state_age_s: float = 1.0,
+        enable_control_gate: bool = True,
+        control_enable_service: str = "/control_enable",
     ) -> None:
         super().__init__(robot_cfg, safety_cfg, max_speed_rad_s)
         self.feedback_joint_topic = feedback_joint_topic
@@ -56,11 +58,16 @@ class ROS2PiperBackend(PiperBackend):
         self.node_name = node_name
         self.startup_timeout_s = startup_timeout_s
         self.max_state_age_s = max_state_age_s
+        self.enable_control_gate = bool(enable_control_gate)
+        self.control_enable_service = control_enable_service
 
         self._rclpy: Any = None
         self._node: Any = None
         self._executor: Any = None
         self._pub: Any = None
+        self._control_enable_client: Any = None
+        self._set_bool_cls: Any = None
+        self._control_gate_opened: bool = False
         self._joint_msg_cls: Any = None
         self._spin_stop = threading.Event()
         self._spin_thread: Optional[threading.Thread] = None
@@ -74,17 +81,20 @@ class ROS2PiperBackend(PiperBackend):
         self._latest_tcp_pose: Optional[List[float]] = None  # [x, y, z, qx, qy, qz, qw]
         self._tcp_stamp: float = 0.0
         self._tcp_rx_count: int = 0
+        self._diagnostics: Dict[str, Dict[str, Any]] = {}
 
     def connect(self) -> None:
         try:
             import rclpy  # type: ignore
+            from diagnostic_msgs.msg import DiagnosticArray  # type: ignore
             from geometry_msgs.msg import PoseStamped  # type: ignore
             from rclpy.executors import SingleThreadedExecutor  # type: ignore
             from sensor_msgs.msg import JointState  # type: ignore
+            from std_srvs.srv import SetBool  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "ROS2PiperBackend requires ROS 2 Jazzy (`rclpy`, `sensor_msgs`, `geometry_msgs`) "
-                "on the Ubuntu robot host."
+                "ROS2PiperBackend requires ROS 2 Jazzy (`rclpy`, `sensor_msgs`, `geometry_msgs`, "
+                "`diagnostic_msgs`, `std_srvs`) on the Ubuntu robot host."
             ) from exc
 
         self._rclpy = rclpy
@@ -92,15 +102,31 @@ class ROS2PiperBackend(PiperBackend):
             rclpy.init()
         self._node = rclpy.create_node(self.node_name)
         self._joint_msg_cls = JointState
+        self._set_bool_cls = SetBool
 
         sensor_qos = _sensor_compatible_qos(depth=10)
-        self._pub = self._node.create_publisher(JointState, self.control_joint_topic, 10)
+        if self.enable_control_gate:
+            self._pub = self._node.create_publisher(JointState, self.control_joint_topic, 10)
+            self._control_enable_client = self._node.create_client(
+                SetBool, self.control_enable_service
+            )
         self._node.create_subscription(
             JointState, self.feedback_joint_topic, self._on_joint_state, sensor_qos
         )
         self._node.create_subscription(
             PoseStamped, self.tcp_pose_topic, self._on_tcp_pose, sensor_qos
         )
+        for diag_key, diag_topic in (
+            ("arm", "/feedback/arm_status"),
+            ("motor", "/feedback/motor_status"),
+            ("gripper", "/feedback/gripper_status"),
+        ):
+            self._node.create_subscription(
+                DiagnosticArray,
+                diag_topic,
+                lambda msg, k=diag_key: self._on_diagnostic(k, msg),
+                sensor_qos,
+            )
 
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self._node)
@@ -115,14 +141,56 @@ class ROS2PiperBackend(PiperBackend):
             with self._state_lock:
                 if self._latest_joints is not None:
                     self._connected = True
-                    return
+                    break
             time.sleep(0.02)
 
-        self._disconnect_hardware()
-        raise TimeoutError(
-            f"Timed out waiting for joint feedback on `{self.feedback_joint_topic}` "
-            f"(waited {self.startup_timeout_s:.1f}s)."
-        )
+        if not self._connected:
+            self._disconnect_hardware()
+            raise TimeoutError(
+                f"Timed out waiting for joint feedback on `{self.feedback_joint_topic}` "
+                f"(waited {self.startup_timeout_s:.1f}s)."
+            )
+
+        # Open patched `agx_arm_ros` external command gate (`/control_enable` SetBool=True)
+        if self.enable_control_gate:
+            self._set_control_gate(True)
+
+    def _set_control_gate(self, enabled: bool, timeout_s: float = 3.0) -> None:
+        if self._control_enable_client is None or self._set_bool_cls is None:
+            return
+        if not self._control_enable_client.wait_for_service(timeout_sec=timeout_s):
+            if enabled:
+                raise RuntimeError(
+                    f"ROS 2 service `{self.control_enable_service}` not ready after {timeout_s:.1f}s. "
+                    "Ensure `/agx_arm_ctrl_single_node` is running (`piper_tools/start_driver.sh`)."
+                )
+            return
+        req = self._set_bool_cls.Request(data=bool(enabled))
+        fut = self._control_enable_client.call_async(req)
+        deadline = time.monotonic() + timeout_s
+        while not fut.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not fut.done():
+            fut.cancel()
+            if enabled:
+                raise TimeoutError(f"Timed out waiting for `{self.control_enable_service}` response.")
+            return
+        resp = fut.result()
+        if enabled and (resp is None or not getattr(resp, "success", False)):
+            raise RuntimeError(
+                f"`{self.control_enable_service}(True)` rejected: {getattr(resp, 'message', resp)}"
+            )
+        self._control_gate_opened = bool(enabled)
+
+    def _on_diagnostic(self, category: str, msg: Any) -> None:
+        entries: Dict[str, Any] = {}
+        for st in getattr(msg, "status", []):
+            raw_lvl = getattr(st, "level", 0)
+            lvl = int.from_bytes(raw_lvl, "little") if isinstance(raw_lvl, (bytes, bytearray)) else int(raw_lvl)
+            vals = {str(kv.key): str(kv.value) for kv in getattr(st, "values", [])}
+            entries[str(st.name)] = {"level": lvl, "message": str(getattr(st, "message", "")), "values": vals}
+        with self._state_lock:
+            self._diagnostics[category] = entries
 
     def _spin_loop(self) -> None:
         while not self._spin_stop.is_set():
@@ -203,6 +271,8 @@ class ROS2PiperBackend(PiperBackend):
                 "tcp_rx_count": self._tcp_rx_count,
                 "tcp_age_s": (now - self._tcp_stamp) if self._tcp_stamp > 0 else float("inf"),
                 "tcp_pose": list(self._latest_tcp_pose) if self._latest_tcp_pose is not None else None,
+                "diagnostics": {k: dict(v) for k, v in self._diagnostics.items()},
+                "control_gate_opened": self._control_gate_opened,
             }
 
     def read_state(self) -> RobotState:
@@ -235,6 +305,11 @@ class ROS2PiperBackend(PiperBackend):
         self._pub.publish(msg)
 
     def _disconnect_hardware(self) -> None:
+        if self._control_gate_opened:
+            try:
+                self._set_control_gate(False, timeout_s=1.0)
+            except Exception:
+                pass
         self._spin_stop.set()
         if self._spin_thread is not None and self._spin_thread.is_alive():
             self._spin_thread.join(timeout=1.0)

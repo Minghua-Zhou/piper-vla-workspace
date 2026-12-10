@@ -11,12 +11,66 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
 from client_piper.cameras import CameraRig, DualCameraFrame
 from client_piper.config import CameraSpec
+
+# Exact wrist RGB tone curve from `robot_host/.../piper_capture/common.py` (applied to all 101 training episodes!)
+_WRIST_TONE_CURVE = bytes(round(255 * (level / 255.0) ** 0.50) for level in range(256))
+
+
+def enhance_wrist_rgb(rgb: Any) -> Any:
+    """Exact match to `piper_capture.common.enhance_wrist_rgb` used during 101-episode training capture!
+
+    Preserves dark stroke detail via 5x5 Gaussian sigma=1.0 unsharp mask (contrast=1.04, dark_detail_gain=1.85)
+    then applies gamma=0.50 shadow/midtone lift LUT. Uses OpenCV if installed on Ubuntu, else exact pure-NumPy.
+    """
+    import numpy as np  # type: ignore
+
+    lut = np.frombuffer(_WRIST_TONE_CURVE, dtype=np.uint8)
+    contrast, dark_detail_gain = 1.04, 1.85
+    try:
+        import cv2  # type: ignore
+
+        blurred = cv2.GaussianBlur(rgb, (5, 5), 1.0)
+        dark_detail = cv2.subtract(blurred, rgb)
+        detailed = cv2.addWeighted(
+            rgb, contrast, dark_detail, -dark_detail_gain, 128.0 * (1.0 - contrast)
+        )
+        return cv2.LUT(detailed, lut)
+    except ImportError:
+        # Exact separable 5x5 Gaussian kernel (sigma=1.0) matching OpenCV BORDER_REFLECT_101
+        raw_k = np.array([math.exp(-0.5 * (x * x) / 1.0) for x in (-2, -1, 0, 1, 2)], dtype=np.float32)
+        k = raw_k / raw_k.sum()
+        arr = np.asarray(rgb, dtype=np.float32)
+        pad_x = np.pad(arr, ((0, 0), (2, 2), (0, 0)), mode="reflect")
+        tmp = (
+            k[0] * pad_x[:, 0:-4]
+            + k[1] * pad_x[:, 1:-3]
+            + k[2] * pad_x[:, 2:-2]
+            + k[3] * pad_x[:, 3:-1]
+            + k[4] * pad_x[:, 4:]
+        )
+        pad_y = np.pad(tmp, ((2, 2), (0, 0), (0, 0)), mode="reflect")
+        blurred = (
+            k[0] * pad_y[0:-4]
+            + k[1] * pad_y[1:-3]
+            + k[2] * pad_y[2:-2]
+            + k[3] * pad_y[3:-1]
+            + k[4] * pad_y[4:]
+        )
+        blurred_u8 = np.clip(np.rint(blurred), 0, 255).astype(np.float32)
+        dark_detail = np.maximum(0.0, blurred_u8 - arr)  # Matches cv2.subtract uint8 saturating subtraction
+        detailed = np.clip(
+            np.rint(arr * contrast - dark_detail * dark_detail_gain + 128.0 * (1.0 - contrast)),
+            0,
+            255,
+        ).astype(np.uint8)
+        return lut[detailed]
 
 
 def _yuyv_to_rgb(yuyv_rows: Any, height: int, width: int) -> Any:
@@ -173,6 +227,8 @@ class ROS2DualCameraRig(CameraRig):
 
     def _on_wrist_image(self, msg: Any) -> None:
         img = decode_ros_image_msg(msg)
+        if getattr(self.wrist_cfg, "enhance_wrist_rgb", False):
+            img = enhance_wrist_rgb(img)
         if self.resize_for_policy:
             img = resize_rgb_nearest_or_pil(img, self.wrist_cfg.policy_size)
         now = time.monotonic()

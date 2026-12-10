@@ -246,13 +246,31 @@ class TestPiperFullPipelines(unittest.TestCase):
         # 1. Verify ROS 2 topics loaded from piper_hardware.yaml (matching real Linux session.json!)
         self.assertEqual(self.cfg.exterior_camera.ros2_rgb_topic, "/piper/global/image_raw")
         self.assertEqual(self.cfg.wrist_camera.ros2_rgb_topic, "/piper/wrist/color/image_raw")
+        self.assertTrue(self.cfg.wrist_camera.enhance_wrist_rgb)
         self.assertEqual(
             self.cfg.wrist_camera.ros2_depth_topic,
             "/piper/wrist/depth/image_rect_raw",
         )
 
-        # 2. Verify ROS 2 JointState name-based mapping (even if scrambled!) + PoseStamped parsing
+        # 2. Verify ROS 2 JointState name-based mapping (even if scrambled!) + DiagnosticArray bytes level
         ros_backend = ROS2PiperBackend(self.cfg.robot, self.cfg.safety)
+        ros_backend._on_diagnostic(
+            "arm",
+            SimpleNamespace(
+                status=[
+                    SimpleNamespace(
+                        name="arm",
+                        level=b"\x00",
+                        message="OK",
+                        values=[
+                            SimpleNamespace(key="ctrl_mode", value="1"),
+                            SimpleNamespace(key="err_status", value="0"),
+                        ],
+                    )
+                ]
+            ),
+        )
+        self.assertEqual(ros_backend.read_diagnostics()["diagnostics"]["arm"]["arm"]["level"], 0)
         ros_backend._on_joint_state(
             SimpleNamespace(
                 name=["gripper", "joint6", "joint5", "joint4", "joint3", "joint2", "joint1"],
@@ -291,6 +309,15 @@ class TestPiperFullPipelines(unittest.TestCase):
         )
         self.assertEqual(int(rgb[0, 0, 0]), 50)   # R
         self.assertEqual(int(rgb[0, 0, 2]), 200)  # B
+
+        # Test wrist RGB enhancement parity with `robot_host/.../piper_capture/common.py` (gamma=0.50 lift)
+        from client_piper.ros2_cameras import enhance_wrist_rgb
+
+        dark_wrist = np.full((16, 16, 3), 76, dtype=np.uint8)  # ~0.30 brightness
+        bright_wrist = enhance_wrist_rgb(dark_wrist)
+        self.assertEqual(bright_wrist.shape, (16, 16, 3))
+        self.assertEqual(bright_wrist.dtype, np.uint8)
+        self.assertGreater(int(bright_wrist.mean()), 130)  # Lifted to ~0.54 matching training distribution!
 
         # Test YUYV422 pure-NumPy decode (neutral gray Y=128, U=128, V=128 -> RGB ~128)
         yuyv_buf = np.full((4, 6 * 2), 128, dtype=np.uint8)
@@ -499,6 +526,17 @@ class TestPiperFullPipelines(unittest.TestCase):
             tf = load_handeye_extrinsic(tpath)
             self.assertAlmostEqual(tf.translation[0], 0.04, places=6)
             self.assertAlmostEqual(tf.translation[2], 0.05, places=6)
+
+            # Also verify exact `robot_host/.../handeye_check.py` list schema: {"position": [x,y,z], "orientation": [qx,qy,qz,qw]}
+            lpath = Path(tmp) / "handeye_piper_real.json"
+            lpath.write_text(
+                json.dumps({"position": [0.042, -0.008, 0.051], "orientation": [0.0, 0.0, 0.0, 1.0]}),
+                encoding="utf-8",
+            )
+            tf_list = load_handeye_extrinsic(lpath)
+            self.assertAlmostEqual(tf_list.translation[0], 0.042, places=6)
+            self.assertAlmostEqual(tf_list.translation[1], -0.008, places=6)
+            self.assertAlmostEqual(tf_list.quat_xyzw[3], 1.0, places=6)
 
         real_calib = Path("/Users/goldfish/joycon/202612071513/pi05_quality/depth/calibration/e5b687525d1eb33584b6.json")
         if real_calib.exists():

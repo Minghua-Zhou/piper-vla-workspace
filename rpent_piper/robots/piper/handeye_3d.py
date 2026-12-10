@@ -325,10 +325,17 @@ def _parse_transform_object(obj: Any) -> Optional[RigidTransform]:
 
     if "position" in obj and "orientation" in obj:
         p, o = obj["position"], obj["orientation"]
-        return RigidTransform(
-            translation=(float(p["x"]), float(p["y"]), float(p["z"])),
-            quat_xyzw=(float(o["x"]), float(o["y"]), float(o["z"]), float(o["w"])),
+        t = (
+            (float(p["x"]), float(p["y"]), float(p["z"]))
+            if isinstance(p, dict)
+            else (float(p[0]), float(p[1]), float(p[2]))
         )
+        q = (
+            (float(o["x"]), float(o["y"]), float(o["z"]), float(o["w"]))
+            if isinstance(o, dict)
+            else (float(o[0]), float(o[1]), float(o[2]), float(o[3]))
+        )
+        return RigidTransform(translation=t, quat_xyzw=q)
 
     return None
 
