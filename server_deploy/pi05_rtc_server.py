@@ -131,6 +131,12 @@ class Pi05RTCEngine:
         from lerobot.policies.factory import make_pre_post_processors  # type: ignore
         from lerobot.policies.pi05 import PI05Config, PI05Policy  # type: ignore
 
+        # Ensure private HF Hub repos authenticate cleanly across huggingface_hub / peft / transformers
+        hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+        if hf_token:
+            os.environ.setdefault("HF_TOKEN", hf_token)
+            os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", hf_token)
+
         self.torch = torch
         self.policy_label = f"{policy_path}/{subfolder}".rstrip("/") if subfolder else policy_path
         self.policy_path = _resolve_policy_dir(policy_path, subfolder=subfolder)
@@ -178,20 +184,36 @@ class Pi05RTCEngine:
                 from peft import PeftConfig, PeftModel  # type: ignore
 
                 peft_cfg = PeftConfig.from_pretrained(self.policy_path)
-                base_id = getattr(peft_cfg, "base_model_name_or_path", None) or "lerobot/pi05_base"
+                raw_base = getattr(peft_cfg, "base_model_name_or_path", None) or ""
+                if not raw_base or (raw_base.startswith("/") and not Path(raw_base).exists()):
+                    base_id = "lerobot/pi05_base"
+                else:
+                    base_id = raw_base
                 print(f"[Card1] Loading base PI05Policy: {base_id}", flush=True)
                 base_policy = PI05Policy.from_pretrained(base_id, config=self.policy_cfg)
                 policy = PeftModel.from_pretrained(base_policy, self.policy_path)
-                if merge_lora and hasattr(policy, "merge_and_unload"):
-                    try:
-                        policy = policy.merge_and_unload()
-                        print("[Card1] Merged LoRA weights into base PI05Policy (zero adapter latency overhead).", flush=True)
-                    except Exception as merge_exc:
-                        print(f"[Card1][Warn] Keeping unmerged PeftModel ({merge_exc}).", flush=True)
         else:
             policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
 
+        if is_peft and merge_lora and hasattr(policy, "merge_and_unload"):
+            try:
+                policy = policy.merge_and_unload()
+                print("[Card1] Merged LoRA weights into base PI05Policy (zero adapter latency overhead).", flush=True)
+            except Exception as merge_exc:
+                print(f"[Card1][Warn] Keeping unmerged PeftModel ({merge_exc}).", flush=True)
+
         self.policy = policy.to(self.device).eval()
+
+        # Re-bind RTCConfig onto loaded policy.config (in case from_pretrained loaded config.json with rtc_config=None)
+        if self._rtc_supported and getattr(self.policy_cfg, "rtc_config", None) is not None:
+            if hasattr(self.policy, "config") and self.policy.config is not None:
+                self.policy.config.rtc_config = self.policy_cfg.rtc_config
+            if hasattr(self.policy, "init_rtc_processor"):
+                try:
+                    self.policy.init_rtc_processor()
+                    print("[Card1] Initialized official policy.rtc_processor for Guided RTC.", flush=True)
+                except Exception as rtc_init_exc:
+                    print(f"[Card1][Warn] init_rtc_processor note ({rtc_init_exc}).", flush=True)
 
         # Load official pre/post processors (including trained QUANTILES stats & tokenizer)
         self.preprocess, self.postprocess = make_pre_post_processors(
@@ -210,21 +232,36 @@ class Pi05RTCEngine:
         print("[Card1] Running startup warmup inference pass...", flush=True)
         t0 = time.monotonic()
         dummy_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        dummy_state = [0.0, 0.39, -0.13, 0.05, 0.75, -0.13, 0.068]
+        dummy_cams = {
+            "observation.images.global": dummy_img,
+            "observation.images.wrist": dummy_img,
+        }
+        dummy_prompt = "put the blue cube into the brown container"
         out, ms = self.infer(
-            state_7d=[0.0, 0.39, -0.13, 0.05, 0.75, -0.13, 0.068],
-            images={
-                "observation.images.global": dummy_img,
-                "observation.images.wrist": dummy_img,
-            },
-            prompt="put the blue cube into the brown container",
+            state_7d=dummy_state,
+            images=dummy_cams,
+            prompt=dummy_prompt,
             rtc_enabled=False,
             delay_steps=0,
             steps_consumed=0,
         )
+        rtc_note = ""
+        if self._rtc_supported and self.rtc_enabled_default:
+            # Verify Guided RTC (`prev_chunk_left_over` + autograd vjp) at startup so call #2 never surprises us on hardware
+            _, rtc_ms = self.infer(
+                state_7d=dummy_state,
+                images=dummy_cams,
+                prompt=dummy_prompt,
+                rtc_enabled=True,
+                delay_steps=2,
+                steps_consumed=3,
+            )
+            rtc_note = f", rtc_guided={rtc_ms:.1f} ms"
         self.reset()
         print(
             f"[Card1] Warmup OK in {(time.monotonic() - t0)*1000:.0f} ms "
-            f"(action_chunk={len(out)}x{len(out[0]) if out else 0}, forward={ms:.1f} ms).",
+            f"(action_chunk={len(out)}x{len(out[0]) if out else 0}, forward={ms:.1f} ms{rtc_note}).",
             flush=True,
         )
 
@@ -317,6 +354,11 @@ class Pi05RTCEngine:
             # Toggle official RTC flag dynamically so Sync vs RTC ablation works live without restart
             if self._rtc_supported and getattr(self.policy_cfg, "rtc_config", None) is not None:
                 self.policy_cfg.rtc_config.enabled = use_rtc
+                if hasattr(self.policy, "config") and getattr(self.policy.config, "rtc_config", None) is not None:
+                    self.policy.config.rtc_config.enabled = use_rtc
+                rtc_proc = getattr(self.policy, "rtc_processor", None)
+                if rtc_proc is not None and getattr(rtc_proc, "rtc_config", None) is not None:
+                    rtc_proc.rtc_config.enabled = use_rtc
 
             kwargs: Dict[str, Any] = {}
             if use_rtc and self._last_norm_chunk is not None:
@@ -332,7 +374,10 @@ class Pi05RTCEngine:
                         kwargs["inference_delay"] = max(0, int(delay_steps))
                         kwargs["execution_horizon"] = self.rtc_execution_horizon
 
-            with self.torch.inference_mode():
+            # MUST use torch.no_grad() (NOT torch.inference_mode()): official Guided RTC uses
+            # `with torch.enable_grad(): x_t.detach().requires_grad_(True)` + `torch.autograd.grad`,
+            # which raises RuntimeError on inference tensors created under inference_mode()!
+            with self.torch.no_grad():
                 raw_chunk = self.policy.predict_action_chunk(batch, **kwargs)
 
             if raw_chunk.ndim == 2:
