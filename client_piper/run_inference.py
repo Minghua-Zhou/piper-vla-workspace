@@ -259,11 +259,21 @@ class AsyncPiperController:
             stopped_reason=stopped_reason,
         )
 
-    def run(self, duration_s: float = 30.0, move_to_ready: bool = True) -> RunSummary:
+    def run(
+        self,
+        duration_s: float = 30.0,
+        move_to_ready: bool = True,
+        start_gripper_m: Optional[float] = None,
+    ) -> RunSummary:
         dt = 1.0 / self.cfg.robot.control_hz
         max_ticks = max(1, int(duration_s * self.cfg.robot.control_hz))
         stopped_reason = "completed"
         recoveries_triggered = 0
+        ready_grip_m = (
+            float(start_gripper_m)
+            if start_gripper_m is not None
+            else float(self.cfg.robot.gripper_max_m)
+        )
 
         self.backend.connect()
         self.cameras.start()
@@ -271,17 +281,16 @@ class AsyncPiperController:
         try:
             if move_to_ready:
                 print(
-                    f"[Controller] Smoothly moving to ready_pose at <= {self.cfg.safety.homing_speed_rad_s:.2f} rad/s..."
+                    f"[Controller] Smoothly moving to ready_pose (grip={ready_grip_m*1000:.1f}mm) "
+                    f"at <= {self.cfg.safety.homing_speed_rad_s:.2f} rad/s..."
                 )
                 self.backend.smooth_move_to(
                     self.cfg.robot.ready_pose_rad,
-                    gripper_m=self.cfg.robot.gripper_max_m,
+                    gripper_m=ready_grip_m,
                     speed_rad_s=self.cfg.safety.homing_speed_rad_s,
                     realtime_sleep=self.realtime_sleep,
                 )
-                self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [
-                    self.cfg.robot.gripper_max_m
-                ]
+                self._last_cmd_7d = list(self.cfg.robot.ready_pose_rad) + [ready_grip_m]
             else:
                 self._last_cmd_7d = self.backend.read_state().as_7d_vector()
             if hasattr(self.policy, "reset"):
@@ -369,7 +378,8 @@ class AsyncPiperController:
                         f"lat={tel.last_latency_ms:5.1f}ms "
                         f"skip={tel.last_skipped_steps:02d} "
                         f"grasp={decision.state.value} "
-                        f"grip={cur_state.gripper_m*1000:4.1f}mm"
+                        f"grip={cur_state.gripper_m*1000:4.1f}mm(cmd={target_gripper*1000:4.1f}) "
+                        f"j2={cur_state.joints_rad[1]:.2f}->{target_joints[1]:.2f}"
                     )
 
                 if self.realtime_sleep:
@@ -435,6 +445,17 @@ def parse_args() -> argparse.Namespace:
         help="Start policy rollout from current arm pose without first moving to ready_pose_rad",
     )
     parser.add_argument(
+        "--start-gripper-m",
+        type=float,
+        default=None,
+        help="Initial gripper opening at ready_pose (default: 0.009m on --ros2/--real matching 100/101 training demos)",
+    )
+    parser.add_argument(
+        "--no-recovery",
+        action="store_true",
+        help="Disable GraspRecoveryMonitor to evaluate pure policy output without recovery maneuvers",
+    )
+    parser.add_argument(
         "--direct-cameras",
         action="store_true",
         help="Open USB cameras directly via OpenCV/pyrealsense2 instead of ROS 2 image topics",
@@ -464,6 +485,8 @@ def main() -> None:
     if args.no_rtc:
         cfg.async_chunking.compensate_latency = False
         cfg.async_chunking.blend_steps = 0
+    if args.no_recovery:
+        cfg.grasp_recovery.enabled = False
 
     if args.mock:
         backend: PiperBackend = MockPiperBackend(
@@ -514,7 +537,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    summary = controller.run(duration_s=args.duration, move_to_ready=not args.skip_ready_move)
+    # Default start gripper on real PiPER matches 100/101 training demos (median 8.9mm closed!)
+    start_grip_m = args.start_gripper_m
+    if start_grip_m is None and (args.ros2 or args.real):
+        start_grip_m = 0.009
+
+    summary = controller.run(
+        duration_s=args.duration,
+        move_to_ready=not args.skip_ready_move,
+        start_gripper_m=start_grip_m,
+    )
     print(
         f"[Done] reason={summary.stopped_reason} | ticks={summary.total_ticks} | "
         f"chunks={summary.chunks_ingested} | avg_lat={summary.avg_latency_ms:.1f}ms | "

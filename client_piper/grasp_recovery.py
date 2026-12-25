@@ -45,12 +45,14 @@ class GraspRecoveryMonitor:
         self.state = GraspState.IDLE
         self._empty_streak = 0
         self._holding_streak = 0
+        self._armed = False  # Only arm after gripper opens (>=40mm) so closed-start demos never false-trigger!
         self.retry_count = 0
 
     def reset_for_new_attempt(self) -> None:
         self.state = GraspState.IDLE
         self._empty_streak = 0
         self._holding_streak = 0
+        self._armed = False
 
     def reset_all(self) -> None:
         self.reset_for_new_attempt()
@@ -86,7 +88,9 @@ class GraspRecoveryMonitor:
         is_actually_empty = actual_gripper_m <= self.cfg.empty_width_threshold_m
 
         if not is_cmd_closed:
-            # Policy intentionally opened the gripper (pre-grasp or release)
+            # Policy intentionally opened the gripper (pre-grasp or release) -> arm grasp detection
+            if cmd_gripper_m >= 0.045 or actual_gripper_m >= 0.040:
+                self._armed = True
             self.state = GraspState.IDLE
             self._empty_streak = 0
             self._holding_streak = 0
@@ -96,6 +100,22 @@ class GraspRecoveryMonitor:
                 reason="",
                 retry_count=self.retry_count,
             )
+
+        # Do not trigger false empty-grasp recovery during closed-gripper initial approach
+        # (100/101 training demos start with closed gripper ~9mm before opening near the cube!)
+        if not self._armed:
+            if actual_gripper_m >= 0.040:
+                self._armed = True
+            else:
+                self.state = GraspState.IDLE
+                self._empty_streak = 0
+                self._holding_streak = 0
+                return RecoveryDecision(
+                    state=self.state,
+                    trigger_recovery=False,
+                    reason="",
+                    retry_count=self.retry_count,
+                )
 
         # Policy commands gripper closed
         if is_actually_empty:

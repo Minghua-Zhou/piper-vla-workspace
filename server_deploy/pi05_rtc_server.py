@@ -19,6 +19,7 @@ import inspect
 import io
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -213,21 +214,42 @@ class Pi05RTCEngine:
         policy = None
         if is_peft:
             print("[Card1] Detected PEFT LoRA adapter (`adapter_config.json`) -> loading base + adapter...", flush=True)
-            try:
-                policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
-            except Exception as direct_exc:
-                print(f"[Card1] Direct from_pretrained note ({direct_exc}); using PeftModel loader...", flush=True)
-                from peft import PeftConfig, PeftModel  # type: ignore
+            from peft import PeftConfig, PeftModel  # type: ignore
 
-                peft_cfg = PeftConfig.from_pretrained(self.policy_path)
-                raw_base = getattr(peft_cfg, "base_model_name_or_path", None) or ""
-                if not raw_base or (raw_base.startswith("/") and not Path(raw_base).exists()):
-                    base_id = "lerobot/pi05_base"
-                else:
-                    base_id = raw_base
-                print(f"[Card1] Loading base PI05Policy: {base_id}", flush=True)
-                base_policy = PI05Policy.from_pretrained(base_id, config=self.policy_cfg)
+            peft_cfg = PeftConfig.from_pretrained(self.policy_path)
+            raw_base = getattr(peft_cfg, "base_model_name_or_path", None) or ""
+            print(
+                f"[Card1] PEFT adapter_config: r={getattr(peft_cfg, 'r', '?')} "
+                f"alpha={getattr(peft_cfg, 'lora_alpha', '?')} base={raw_base!r}",
+                flush=True,
+            )
+            parent_match = re.search(r"(checkpoints/\d+)", raw_base)
+            if raw_base.startswith("/") and not Path(raw_base).exists() and parent_match and "/" in policy_path:
+                # Continuation adapter stacked on a Colab-cached parent milestone (e.g. checkpoints/017500)!
+                # Merge parent milestone onto lerobot/pi05_base FIRST so steps 0..17500 are NEVER lost!
+                parent_sub = parent_match.group(1)
+                print(
+                    f"[Card1] Detected stacked continuation LoRA on `{parent_sub}` -> "
+                    f"reconstructing full chain: lerobot/pi05_base + {parent_sub} + {self.policy_label}!",
+                    flush=True,
+                )
+                parent_dir = _resolve_policy_dir(policy_path, subfolder=parent_sub)
+                base_policy = PI05Policy.from_pretrained("lerobot/pi05_base", config=self.policy_cfg)
+                parent_peft = PeftModel.from_pretrained(base_policy, parent_dir)
+                base_policy = parent_peft.merge_and_unload()
                 policy = PeftModel.from_pretrained(base_policy, self.policy_path)
+            else:
+                try:
+                    policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
+                except Exception as direct_exc:
+                    print(f"[Card1] Direct from_pretrained note ({direct_exc}); using PeftModel loader...", flush=True)
+                    if not raw_base or (raw_base.startswith("/") and not Path(raw_base).exists()):
+                        base_id = "lerobot/pi05_base"
+                    else:
+                        base_id = raw_base
+                    print(f"[Card1] Loading base PI05Policy: {base_id}", flush=True)
+                    base_policy = PI05Policy.from_pretrained(base_id, config=self.policy_cfg)
+                    policy = PeftModel.from_pretrained(base_policy, self.policy_path)
         else:
             policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
 
@@ -295,9 +317,12 @@ class Pi05RTCEngine:
             )
             rtc_note = f", rtc_guided={rtc_ms:.1f} ms"
         self.reset()
+        s0 = [round(v, 3) for v in out[0][:7]] if out else []
+        s_end = [round(v, 3) for v in out[-1][:7]] if out else []
         print(
             f"[Card1] Warmup OK in {(time.monotonic() - t0)*1000:.0f} ms "
-            f"(action_chunk={len(out)}x{len(out[0]) if out else 0}, forward={ms:.1f} ms{rtc_note}).",
+            f"(action_chunk={len(out)}x{len(out[0]) if out else 0}, forward={ms:.1f} ms{rtc_note}) "
+            f"step0={s0} stepEnd={s_end}.",
             flush=True,
         )
 
