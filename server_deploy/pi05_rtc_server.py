@@ -113,6 +113,40 @@ def _has_peft_adapter(policy_path: str) -> bool:
         return False
 
 
+def _resolve_pi05_dtype(torch_mod: Any, dtype_str: str, policy_cfg: Any) -> Any:
+    """Resolve the exact precision value (`torch.bfloat16`, `'bf16'`, or `'bfloat16'`) expected by this lerobot build."""
+    want_bf16 = str(dtype_str).lower() in ("bfloat16", "bf16", "torch.bfloat16")
+    try:
+        from lerobot.policies.pi05.modeling_pi05 import PaliGemmaWithExpertModel  # type: ignore
+
+        fn = PaliGemmaWithExpertModel.to_bfloat16_for_selected_params
+        sig = inspect.signature(fn)
+        prec_param = sig.parameters.get("precision")
+        default_val = prec_param.default if prec_param is not None else inspect.Parameter.empty
+        if isinstance(default_val, torch_mod.dtype):
+            return torch_mod.bfloat16 if want_bf16 else torch_mod.float32
+        if isinstance(default_val, str):
+            if default_val in ("bf16", "fp32"):
+                return "bf16" if want_bf16 else "fp32"
+            if default_val in ("bfloat16", "float32"):
+                return "bfloat16" if want_bf16 else "float32"
+        src = inspect.getsource(fn)
+        if '"bfloat16"' in src or "'bfloat16'" in src:
+            return "bfloat16" if want_bf16 else "float32"
+        if '"bf16"' in src or "'bf16'" in src:
+            return "bf16" if want_bf16 else "fp32"
+        if "torch.bfloat16" in src:
+            return torch_mod.bfloat16 if want_bf16 else torch_mod.float32
+    except Exception:
+        pass
+    existing = getattr(policy_cfg, "dtype", None)
+    if isinstance(existing, torch_mod.dtype):
+        return torch_mod.bfloat16 if want_bf16 else torch_mod.float32
+    if isinstance(existing, str) and existing in ("bf16", "fp32"):
+        return "bf16" if want_bf16 else "fp32"
+    return "bfloat16" if want_bf16 else "float32"
+
+
 class Pi05RTCEngine:
     """Thread-safe PyTorch LeRobot π₀.₅ + PEFT LoRA + Official RTC inference engine."""
 
@@ -152,7 +186,9 @@ class Pi05RTCEngine:
         self.policy_cfg = PI05Config.from_pretrained(self.policy_path)
         self.policy_cfg.device = str(self.device)
         if hasattr(self.policy_cfg, "dtype"):
-            self.policy_cfg.dtype = dtype
+            resolved_dtype = _resolve_pi05_dtype(torch, dtype, self.policy_cfg)
+            self.policy_cfg.dtype = resolved_dtype
+            print(f"[Card1] Resolved PI05 precision: {resolved_dtype!r}", flush=True)
 
         # Configure official LeRobot RTCConfig when available
         self._rtc_supported = False
