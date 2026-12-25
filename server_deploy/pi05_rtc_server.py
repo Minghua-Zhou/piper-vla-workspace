@@ -213,7 +213,8 @@ class Pi05RTCEngine:
         is_peft = _has_peft_adapter(self.policy_path)
         policy = None
         if is_peft:
-            print("[Card1] Detected PEFT LoRA adapter (`adapter_config.json`) -> loading base + adapter...", flush=True)
+            print("[Card1] Detected PEFT LoRA adapter (`adapter_config.json`) -> explicitly loading base + LoRA adapter...", flush=True)
+            import copy
             from peft import PeftConfig, PeftModel  # type: ignore
 
             peft_cfg = PeftConfig.from_pretrained(self.policy_path)
@@ -223,10 +224,13 @@ class Pi05RTCEngine:
                 f"alpha={getattr(peft_cfg, 'lora_alpha', '?')} base={raw_base!r}",
                 flush=True,
             )
+            # Clean base_cfg (disable use_peft flag so PI05Policy.from_pretrained ALWAYS loads full base model.safetensors!)
+            base_cfg = copy.deepcopy(self.policy_cfg)
+            if hasattr(base_cfg, "use_peft"):
+                base_cfg.use_peft = False
+
             parent_match = re.search(r"(checkpoints/\d+)", raw_base)
             if raw_base.startswith("/") and not Path(raw_base).exists() and parent_match and "/" in policy_path:
-                # Continuation adapter stacked on a Colab-cached parent milestone (e.g. checkpoints/017500)!
-                # Merge parent milestone onto lerobot/pi05_base FIRST so steps 0..17500 are NEVER lost!
                 parent_sub = parent_match.group(1)
                 print(
                     f"[Card1] Detected stacked continuation LoRA on `{parent_sub}` -> "
@@ -234,31 +238,46 @@ class Pi05RTCEngine:
                     flush=True,
                 )
                 parent_dir = _resolve_policy_dir(policy_path, subfolder=parent_sub)
-                base_policy = PI05Policy.from_pretrained("lerobot/pi05_base", config=self.policy_cfg)
-                parent_peft = PeftModel.from_pretrained(base_policy, parent_dir)
-                base_policy = parent_peft.merge_and_unload()
-                policy = PeftModel.from_pretrained(base_policy, self.policy_path)
+                base_policy = PI05Policy.from_pretrained("lerobot/pi05_base", config=base_cfg)
+                base_policy = PeftModel.from_pretrained(base_policy, parent_dir).merge_and_unload()
             else:
-                try:
-                    policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
-                except Exception as direct_exc:
-                    print(f"[Card1] Direct from_pretrained note ({direct_exc}); using PeftModel loader...", flush=True)
-                    if not raw_base or (raw_base.startswith("/") and not Path(raw_base).exists()):
-                        base_id = "lerobot/pi05_base"
-                    else:
-                        base_id = raw_base
-                    print(f"[Card1] Loading base PI05Policy: {base_id}", flush=True)
-                    base_policy = PI05Policy.from_pretrained(base_id, config=self.policy_cfg)
-                    policy = PeftModel.from_pretrained(base_policy, self.policy_path)
+                if not raw_base or (raw_base.startswith("/") and not Path(raw_base).exists()):
+                    base_id = "lerobot/pi05_base"
+                else:
+                    base_id = raw_base
+                print(f"[Card1] Loading full base PI05Policy weights from: {base_id}", flush=True)
+                base_policy = PI05Policy.from_pretrained(base_id, config=base_cfg)
+
+            # Snapshot LoRA-adapted weights BEFORE merge to verify adapter weights actually applied (non-zero delta!)
+            snap_params: Dict[str, Any] = {}
+            for pname, pval in base_policy.named_parameters():
+                if "action_out_proj.weight" in pname or (
+                    "gemma_expert" in pname and "self_attn.q_proj.weight" in pname and len(snap_params) < 2
+                ):
+                    snap_params[pname] = pval.detach().float().clone()
+
+            print(f"[Card1] Applying PEFT LoRA adapter from: {self.policy_path}", flush=True)
+            policy = PeftModel.from_pretrained(base_policy, self.policy_path)
+            if merge_lora and hasattr(policy, "merge_and_unload"):
+                policy = policy.merge_and_unload()
+                print("[Card1] Merged LoRA weights into base PI05Policy.", flush=True)
+
+            if snap_params:
+                after_map = dict(policy.named_parameters())
+                max_delta = 0.0
+                for pname, before_w in snap_params.items():
+                    after_w = after_map.get(pname)
+                    if after_w is not None:
+                        d = float((after_w.detach().float() - before_w).norm().item())
+                        max_delta = max(max_delta, d)
+                        print(f"[Card1] Verified LoRA merge delta on `{pname}`: L2={d:.6f}", flush=True)
+                if max_delta < 1e-6:
+                    raise RuntimeError(
+                        f"LoRA adapter `{self.policy_path}` produced ZERO weight change! "
+                        "Refusing to serve unadapted weights."
+                    )
         else:
             policy = PI05Policy.from_pretrained(self.policy_path, config=self.policy_cfg)
-
-        if is_peft and merge_lora and hasattr(policy, "merge_and_unload"):
-            try:
-                policy = policy.merge_and_unload()
-                print("[Card1] Merged LoRA weights into base PI05Policy (zero adapter latency overhead).", flush=True)
-            except Exception as merge_exc:
-                print(f"[Card1][Warn] Keeping unmerged PeftModel ({merge_exc}).", flush=True)
 
         self.policy = policy.to(self.device).eval()
 
