@@ -80,10 +80,10 @@ endpoints:
 
 # 异步动作块缓冲与 RTC 参数 (针对 15 Hz 采数频率校准!)
 async_chunking:
-  # 15 Hz 下 50 步 = 3.33 秒视野；常见执行视界 15 步 = 1.0 秒
+  # 15 Hz 下 50 步 = 3.33 秒视野；执行视界 15 步 = 1.0 秒（对齐训练 --policy.n_action_steps=15）
   chunk_size: 50
-  # 剩余 <= 12 步 (0.8s) 时后台线程提前向租卡 1 发起异步推理
-  refill_threshold: 12
+  # 剩余 <= 35 步（即仅开环执行 15 步 = 1.0s）即向租卡 1 发起异步推理，大幅抑制盲跑偏移！
+  refill_threshold: 35
   blend_steps: 4
   compensate_latency: true
   max_skip_steps: 10

@@ -208,7 +208,8 @@ class HTTPPolicyClient(PolicyClient):
         self,
         cfg: WorkspaceConfig,
         rtc_enabled: bool = True,
-        jpeg_quality: int = 92,
+        jpeg_quality: int = 85,
+        max_upload_width: int = 320,
     ) -> None:
         self.cfg = cfg
         self.base_url = f"http://{cfg.vla_endpoint.host}:{cfg.vla_endpoint.port}"
@@ -216,6 +217,7 @@ class HTTPPolicyClient(PolicyClient):
         self.timeout_s = cfg.vla_endpoint.timeout_s
         self.rtc_enabled = bool(rtc_enabled)
         self.jpeg_quality = int(jpeg_quality)
+        self.max_upload_width = int(max_upload_width)
         # Bypass macOS/Linux system HTTP proxies (e.g. Clash/Surge) for local/SSH-tunnel endpoints!
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -251,10 +253,14 @@ class HTTPPolicyClient(PolicyClient):
             "prompt": prompt,
             "cameras": {
                 self.cfg.exterior_camera.openpi_key: _encode_frame_payload(
-                    frame.exterior_rgb, jpeg_quality=self.jpeg_quality
+                    frame.exterior_rgb,
+                    jpeg_quality=self.jpeg_quality,
+                    max_width=self.max_upload_width,
                 ),
                 self.cfg.wrist_camera.openpi_key: _encode_frame_payload(
-                    frame.wrist_rgb, jpeg_quality=self.jpeg_quality
+                    frame.wrist_rgb,
+                    jpeg_quality=self.jpeg_quality,
+                    max_width=self.max_upload_width,
                 ),
             },
             "rtc": {
@@ -284,8 +290,14 @@ class HTTPPolicyClient(PolicyClient):
         return [[float(v) for v in row[:7]] for row in actions]
 
 
-def _encode_frame_payload(img: Any, jpeg_quality: int = 92) -> Dict[str, Any]:
-    """Encode a real HxWx3 uint8 NumPy RGB array as base64 JPEG (fallback to metadata for mock frames)."""
+def _encode_frame_payload(
+    img: Any, jpeg_quality: int = 85, max_width: int = 320
+) -> Dict[str, Any]:
+    """Encode a real HxWx3 uint8 NumPy RGB array as aspect-preserving base64 JPEG.
+
+    Downscaling 640x480 -> 320x240 preserves exact 4:3 aspect ratio (matching PI05's internal
+    `resize_with_pad(224, 224)` letterbox) while cutting SSH tunnel upload size ~8x!
+    """
     if hasattr(img, "shape") and len(getattr(img, "shape", ())) == 3:
         meta: Dict[str, Any] = {
             "shape": list(img.shape),
@@ -294,8 +306,13 @@ def _encode_frame_payload(img: Any, jpeg_quality: int = 92) -> Dict[str, Any]:
         try:
             from PIL import Image  # type: ignore
 
+            pil_img = Image.fromarray(img)
+            if max_width > 0 and pil_img.width > max_width:
+                new_h = max(1, int(round(pil_img.height * (max_width / pil_img.width))))
+                pil_img = pil_img.resize((max_width, new_h), Image.Resampling.BILINEAR)
+                meta["shape"] = [new_h, max_width, 3]
             buf = io.BytesIO()
-            Image.fromarray(img).save(buf, format="JPEG", quality=jpeg_quality)
+            pil_img.save(buf, format="JPEG", quality=jpeg_quality)
             meta["image_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
             meta["format"] = "jpeg"
         except Exception:
