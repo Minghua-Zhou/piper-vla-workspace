@@ -58,6 +58,58 @@ class AsyncPiperController:
         self._last_ingest_tick = 0
         self._last_cmd_7d = list(cfg.robot.ready_pose_rad) + [cfg.robot.gripper_max_m]
         self._worker_threads: list[threading.Thread] = []
+        self._z_floor_hits = 0
+
+    def _enforce_ee_z_floor(
+        self,
+        cur_joints: list[float],
+        target_joints: list[float],
+        min_ee_z_m: Optional[float],
+    ) -> list[float]:
+        """Soft Jacobian Z-floor clamp: prevents downward table slams while preserving X/Y motion."""
+        if min_ee_z_m is None or min_ee_z_m <= 0.0:
+            return target_joints
+        try:
+            import numpy as np  # type: ignore
+            from rpent_piper.robots.piper.kinematics import (
+                forward_kinematics,
+                positional_jacobian,
+            )
+
+            fk_cur, _ = forward_kinematics(cur_joints)
+            fk_tgt, _ = forward_kinematics(target_joints)
+            # Anchor differential FK to live firmware /feedback/tcp_pose.z when available (zero bias!)
+            live_tcp = (
+                self.backend.read_tcp_pose()
+                if hasattr(self.backend, "read_tcp_pose")
+                else None
+            )
+            cur_z = float(live_tcp[2]) if live_tcp is not None else float(fk_cur[2])
+            pred_z = cur_z + float(fk_tgt[2] - fk_cur[2])
+            if pred_z >= min_ee_z_m:
+                return target_joints
+
+            # Project target_joints smoothly upward along Jacobian Z-row so X/Y stays free
+            q_out = np.asarray(target_joints, dtype=np.float64).copy()
+            for _ in range(5):
+                p_now, _, J_pos = positional_jacobian(q_out)
+                z_now = cur_z + float(p_now[2] - fk_cur[2])
+                deficit = float(min_ee_z_m) - z_now
+                if deficit <= 1e-4:
+                    break
+                J_z = J_pos[2, :]
+                denom = float(np.dot(J_z, J_z)) + 1e-5
+                dq = np.clip((deficit / denom) * J_z, -0.10, 0.10)
+                q_out = q_out + dq
+                for i in range(6):
+                    q_out[i] = max(
+                        self.cfg.robot.joint_min_rad[i],
+                        min(self.cfg.robot.joint_max_rad[i], float(q_out[i])),
+                    )
+            self._z_floor_hits += 1
+            return [float(x) for x in q_out.tolist()]
+        except Exception:
+            return target_joints
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -264,6 +316,7 @@ class AsyncPiperController:
         duration_s: float = 30.0,
         move_to_ready: bool = True,
         start_gripper_m: Optional[float] = None,
+        min_ee_z_m: Optional[float] = None,
     ) -> RunSummary:
         dt = 1.0 / self.cfg.robot.control_hz
         max_ticks = max(1, int(duration_s * self.cfg.robot.control_hz))
@@ -335,16 +388,21 @@ class AsyncPiperController:
                     print(f"[Watchdog] {stopped_reason} -> aborting safely to park pose.")
                     break
 
-                # 3. Apply action mode (absolute vs delta) + SafetyGuard velocity/limit clamping
+                # 3. Apply action mode (absolute vs delta) + Z-floor tabletop clamp + SafetyGuard
+                cur_state_pre = self.backend.read_state()
                 if self.cfg.async_chunking.action_mode == "delta_joint" and from_buf:
-                    cur_state = self.backend.read_state()
                     target_joints = [
-                        c + d for c, d in zip(cur_state.joints_rad, action_7d[:6])
+                        c + d for c, d in zip(cur_state_pre.joints_rad, action_7d[:6])
                     ]
                     target_gripper = action_7d[6]
                 else:
                     target_joints = action_7d[:6]
                     target_gripper = action_7d[6]
+
+                if from_buf and min_ee_z_m is not None and min_ee_z_m > 0.0:
+                    target_joints = self._enforce_ee_z_floor(
+                        cur_state_pre.joints_rad, target_joints, min_ee_z_m
+                    )
 
                 guard_res = self.backend.send_command(
                     desired_joints_rad=target_joints,
@@ -456,6 +514,12 @@ def parse_args() -> argparse.Namespace:
         help="Disable GraspRecoveryMonitor to evaluate pure policy output without recovery maneuvers",
     )
     parser.add_argument(
+        "--min-ee-z",
+        type=float,
+        default=None,
+        help="Soft Jacobian tabletop Z-floor clamp on flange /feedback/tcp_pose.z in meters (default: 0.092 on --ros2; 0 to disable)",
+    )
+    parser.add_argument(
         "--direct-cameras",
         action="store_true",
         help="Open USB cameras directly via OpenCV/pyrealsense2 instead of ROS 2 image topics",
@@ -542,10 +606,18 @@ def main() -> None:
     if start_grip_m is None and (args.ros2 or args.real):
         start_grip_m = 0.009
 
+    # Default tabletop Z-floor protection on real PiPER (matches dataset blue grasp avg=0.103m, q01=0.088m)
+    min_ee_z_m = args.min_ee_z
+    if min_ee_z_m is None and (args.ros2 or args.real):
+        min_ee_z_m = 0.092
+    elif min_ee_z_m is not None and min_ee_z_m <= 0.0:
+        min_ee_z_m = None
+
     summary = controller.run(
         duration_s=args.duration,
         move_to_ready=not args.skip_ready_move,
         start_gripper_m=start_grip_m,
+        min_ee_z_m=min_ee_z_m,
     )
     print(
         f"[Done] reason={summary.stopped_reason} | ticks={summary.total_ticks} | "
